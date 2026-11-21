@@ -9,9 +9,11 @@ NUMERIC(15,3), INTEGER, текст без NUL), поэтому значение,
 """
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from enum import StrEnum
 from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import (
@@ -245,3 +247,187 @@ def active_vat_rates[T: _HasPeriod](rates: Iterable[T], on_date: date) -> list[T
         if (rate.valid_from is None or rate.valid_from <= on_date)
         and (rate.valid_to is None or on_date <= rate.valid_to)
     ]
+
+
+class Status(StrEnum):
+    """Статус документа (PRD §6.10). Коды идут в API, названия в интерфейс."""
+
+    UPLOADED = "uploaded"
+    PROCESSING = "processing"
+    NEEDS_REVIEW = "needs_review"
+    VERIFIED = "verified"
+    FAILED = "failed"
+
+
+STATUS_NAMES: dict[Status, str] = {
+    Status.UPLOADED: "загружен",
+    Status.PROCESSING: "распознаётся",
+    Status.NEEDS_REVIEW: "требует проверки",
+    Status.VERIFIED: "проверен",
+    Status.FAILED: "ошибка обработки",
+}
+
+# Источники значений поля (PRD §5). Введённое человеком значение всегда уверенное.
+SOURCE_USER = "user"
+SOURCE_COMPUTED = "computed"
+USER_CONFIDENCE = 1.0
+
+# Колонки document_lines, общие для чека и З-2.
+LINE_COLUMNS = (
+    "line_no",
+    "name",
+    "nomenclature_number",
+    "unit",
+    "qty_to_release",
+    "quantity",
+    "price",
+    "amount",
+    "discount",
+    "vat_rate",
+    "vat_amount",
+    "category_id",
+)
+
+# Код поля строки в API -> колонка. Отличаются только графы З-2: «отпущено» (графа 6)
+# лежит в quantity, «сумма с НДС» (графа 8) в amount.
+CODE_TO_COLUMN: dict[str, dict[str, str]] = {
+    "receipt": {code: code for code in ReceiptLine.model_fields},
+    "z2": {
+        **{code: code for code in Z2Line.model_fields},
+        "qty_released": "quantity",
+        "amount_with_vat": "amount",
+    },
+}
+
+
+@dataclass(frozen=True)
+class LineRecord:
+    """Строка документа в виде, готовом к записи в document_lines.
+
+    columns: колонка -> значение (все колонки из LINE_COLUMNS, пустые None).
+    confidence и sources: код поля -> уверенность и источник, только для заполненных."""
+
+    columns: dict[str, Any]
+    confidence: dict[str, float]
+    sources: dict[str, str]
+
+
+def _empty_field() -> dict[str, Any]:
+    return {"value": None, "confidence": None, "source": None}
+
+
+def new_fields(fields: BaseModel) -> dict[str, dict[str, Any]]:
+    """Поля шапки, введённые пользователем, в виде для documents.fields: значение,
+    уверенность 1,0 и источник user. Пустые поля не сохраняются."""
+    values = fields.model_dump(mode="json", exclude_none=True)
+    return {
+        code: {
+            "value": value,
+            "confidence": USER_CONFIDENCE,
+            "source": SOURCE_USER,
+        }
+        for code, value in values.items()
+    }
+
+
+def new_line_record(doc_type: str, line: BaseModel, position: int) -> LineRecord:
+    """Строка, введённая пользователем. Недостающее заполняется сама, с источником computed:
+    количество в строке чека равно 1, номер по порядку в З-2 равен позиции."""
+    values = line.model_dump(exclude_none=True)
+    sources = {code: SOURCE_USER for code in values}
+
+    if doc_type == "receipt" and "quantity" not in values:
+        values["quantity"] = Decimal(1).quantize(_THOUSANDTHS)
+        sources["quantity"] = SOURCE_COMPUTED
+    if doc_type == "z2" and "line_no" not in values:
+        values["line_no"] = position
+        sources["line_no"] = SOURCE_COMPUTED
+
+    columns: dict[str, Any] = dict.fromkeys(LINE_COLUMNS)
+    for code, value in values.items():
+        columns[CODE_TO_COLUMN[doc_type][code]] = value
+
+    return LineRecord(
+        columns=columns,
+        confidence=dict.fromkeys(values, USER_CONFIDENCE),
+        sources=sources,
+    )
+
+
+def expand_header(
+    doc_type: str, stored_fields: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Все поля шапки типа документа: сохранённые как есть, остальные пустые."""
+    return {
+        code: stored_fields.get(code) or _empty_field()
+        for code in HEADER_MODELS[doc_type].model_fields
+    }
+
+
+def expand_line(
+    doc_type: str,
+    columns: Mapping[str, Any],
+    confidence: Mapping[str, float],
+    sources: Mapping[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Все поля строки типа документа по колонкам из базы, с кодами полей из PRD."""
+    mapping = CODE_TO_COLUMN[doc_type]
+    model = LINE_MODELS[doc_type].model_validate(
+        {code: columns.get(column) for code, column in mapping.items()}
+    )
+
+    expanded = {}
+    for code, value in model.model_dump(mode="json").items():
+        if value is None:
+            expanded[code] = _empty_field()
+        else:
+            expanded[code] = {
+                "value": value,
+                "confidence": confidence.get(code),
+                "source": sources.get(code),
+            }
+    return expanded
+
+
+def _receipt_columns(fields: ReceiptFields) -> dict[str, Any]:
+    return {
+        "doc_number": fields.receipt_number,
+        # Реестр показывает местную дату: чек в 01:00 по Алматы это ещё вчера по UTC.
+        "doc_date": fields.issued_at.astimezone(APP_TZ).date()
+        if fields.issued_at
+        else None,
+        "issued_at": fields.issued_at,
+        "counterparty_name": fields.seller_name,
+        "counterparty_bin": fields.seller_bin,
+        "fiscal_sign": fields.fiscal_sign,
+        "total": fields.total,
+        "vat_total": fields.vat_total,
+    }
+
+
+def _z2_columns(fields: Z2Fields) -> dict[str, Any]:
+    return {
+        "doc_number": fields.doc_number,
+        "doc_date": fields.doc_date,
+        "issued_at": None,
+        # Контрагент З-2 это организация из шапки формы. Если её не заполнили, берём отправителя.
+        "counterparty_name": fields.org_name or fields.sender_name,
+        "counterparty_bin": fields.org_bin,
+        "fiscal_sign": None,
+        "total": fields.total_amount_with_vat,
+        "vat_total": fields.total_vat,
+    }
+
+
+def registry_columns(doc_type: str, stored_fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Колонки documents, дублирующие поля ради фильтров и сортировки реестра. Считаются
+    из documents.fields при каждой записи и отдельно не меняются."""
+    values = {code: item["value"] for code, item in stored_fields.items()}
+
+    match doc_type:
+        case "receipt":
+            return _receipt_columns(ReceiptFields.model_validate(values))
+        case "z2":
+            return _z2_columns(Z2Fields.model_validate(values))
+
+    raise ValueError(f"неизвестный тип документа: {doc_type}")

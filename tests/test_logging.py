@@ -187,6 +187,20 @@ def test_one_access_record_per_request_with_route_template(
     assert record["request_id"] == response.headers["X-Request-ID"]
 
 
+def test_document_id_reaches_the_access_record(client: TestClient, logs: LogCapture):
+    logs.clear()
+    created = client.post("/documents", json={"type": "receipt"}).json()
+    (create_record,) = logs.access_records()
+    logs.clear()
+
+    client.get(f"/documents/{created['id']}")
+
+    (get_record,) = logs.access_records()
+    assert create_record["document_id"] == created["id"]
+    assert get_record["document_id"] == created["id"]
+    assert get_record["path"] == "/documents/{document_id}"
+
+
 @pytest.mark.no_auth
 def test_user_id_is_absent_for_unauthenticated_request(
     client: TestClient, logs: LogCapture

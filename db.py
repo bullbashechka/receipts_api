@@ -1,13 +1,22 @@
 from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
+from documents import LINE_COLUMNS, LineRecord, expand_header, expand_line
+from logging_setup import get_request_id
 from models import (
+    AuditEntryOut,
     CategoryOut,
+    DocumentListOut,
+    DocumentOut,
+    FieldValueOut,
     ItemOut,
+    LineOut,
     ReceiptOut,
     Stat,
     UserLoginOut,
@@ -418,3 +427,260 @@ def close_vat_rate(conn: psycopg.Connection, code: str, valid_to: date) -> bool:
         )
 
         return cur.rowcount == 1
+
+
+_INSERT_LINE = (
+    f"INSERT INTO document_lines (document_id, position, {', '.join(LINE_COLUMNS)}, "
+    "confidence, sources) "
+    f"VALUES ({', '.join(['%s'] * (len(LINE_COLUMNS) + 4))})"
+)
+
+_DOCUMENT_COLUMNS = (
+    "id, type, status, source, version, created_at, updated_at, confirmed_at, "
+    "warnings_count, fields"
+)
+
+
+def _jsonb(value: Any) -> Jsonb | None:
+    """Пустое значение хранится как NULL, а не как JSON null."""
+    return None if value is None else Jsonb(value)
+
+
+def save_document(
+    conn: psycopg.Connection,
+    user_id: int,
+    doc_type: str,
+    source: str,
+    status: str,
+    fields: dict[str, Any],
+    registry: dict[str, Any],
+    lines: list[LineRecord],
+) -> int:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO documents (
+                user_id, type, status, source, fields, doc_number, doc_date, issued_at,
+                counterparty_name, counterparty_bin, fiscal_sign, total, vat_total
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
+            """,
+            (
+                user_id,
+                doc_type,
+                status,
+                source,
+                Jsonb(fields),
+                registry["doc_number"],
+                registry["doc_date"],
+                registry["issued_at"],
+                registry["counterparty_name"],
+                registry["counterparty_bin"],
+                registry["fiscal_sign"],
+                registry["total"],
+                registry["vat_total"],
+            ),
+        )
+
+        fetched_row = cur.fetchone()
+
+        if fetched_row is None:
+            raise RuntimeError("INSERT не вернул id")
+
+        document_id = fetched_row[0]
+
+        cur.executemany(
+            _INSERT_LINE,
+            [
+                (
+                    document_id,
+                    position,
+                    *(line.columns[column] for column in LINE_COLUMNS),
+                    Jsonb(line.confidence),
+                    Jsonb(line.sources),
+                )
+                for position, line in enumerate(lines, start=1)
+            ],
+        )
+
+    return document_id
+
+
+def _documents_out(
+    cur: psycopg.Cursor[dict[str, Any]], rows: list[dict[str, Any]]
+) -> list[DocumentOut]:
+    """Собирает документы из строк documents. Строки всех документов берутся одним запросом."""
+    if not rows:
+        return []
+
+    types = {row["id"]: row["type"] for row in rows}
+
+    cur.execute(
+        f"""
+        SELECT id, document_id, position, confidence, sources, {", ".join(LINE_COLUMNS)}
+        FROM document_lines
+        WHERE document_id = ANY(%s)
+        ORDER BY document_id, position
+        """,
+        (list(types),),
+    )
+
+    lines_by_document: dict[int, list[LineOut]] = defaultdict(list)
+
+    for line in cur.fetchall():
+        document_id = line["document_id"]
+        expanded = expand_line(
+            types[document_id], line, line["confidence"], line["sources"]
+        )
+        lines_by_document[document_id].append(
+            LineOut(
+                id=line["id"],
+                position=line["position"],
+                fields={code: FieldValueOut(**item) for code, item in expanded.items()},
+            )
+        )
+
+    documents = []
+
+    for row in rows:
+        header = expand_header(row["type"], row["fields"])
+        documents.append(
+            DocumentOut(
+                **{key: value for key, value in row.items() if key != "fields"},
+                fields={code: FieldValueOut(**item) for code, item in header.items()},
+                lines=lines_by_document.get(row["id"], []),
+            )
+        )
+
+    return documents
+
+
+def fetch_document(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> DocumentOut | None:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            f"""
+            SELECT {_DOCUMENT_COLUMNS}
+            FROM documents
+            WHERE id = %s
+            AND user_id = %s
+            """,
+            (document_id, user_id),
+        )
+
+        row = cur.fetchone()
+
+        if row is None:
+            return None
+
+        (document,) = _documents_out(cur, [row])
+
+    return document
+
+
+def fetch_documents(
+    conn: psycopg.Connection,
+    user_id: int,
+    doc_type: str | None,
+    limit: int,
+    offset: int,
+) -> DocumentListOut:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            f"""
+            SELECT {_DOCUMENT_COLUMNS}
+            FROM documents
+            WHERE user_id = %s
+            AND (%s::text IS NULL OR type = %s)
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s OFFSET %s
+            """,
+            (user_id, doc_type, doc_type, limit, offset),
+        )
+
+        rows = cur.fetchall()
+        documents = _documents_out(cur, rows)
+
+        cur.execute(
+            """
+            SELECT count(*) AS total_count
+            FROM documents
+            WHERE user_id = %s
+            AND (%s::text IS NULL OR type = %s)
+            """,
+            (user_id, doc_type, doc_type),
+        )
+
+        counted = cur.fetchone()
+
+    if counted is None:
+        raise RuntimeError("count не вернул строку")
+
+    return DocumentListOut(items=documents, total_count=counted["total_count"])
+
+
+def save_audit(
+    conn: psycopg.Connection,
+    owner_id: int,
+    action: str,
+    document_id: int | None = None,
+    actor: str = "user",
+    field_path: str | None = None,
+    old_value: Any = None,
+    new_value: Any = None,
+    details: Any = None,
+) -> None:
+    """Запись журнала. Идёт в той же транзакции, что и изменение: откат убирает обе."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO document_audit (
+                owner_id, document_id, actor, action, field_path,
+                old_value, new_value, details, request_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                owner_id,
+                document_id,
+                actor,
+                action,
+                field_path,
+                _jsonb(old_value),
+                _jsonb(new_value),
+                _jsonb(details),
+                get_request_id(),
+            ),
+        )
+
+
+def fetch_audit(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> list[AuditEntryOut] | None:
+    """Журнал документа. None, если документа нет или он чужой."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT 1 FROM documents WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        )
+
+        if cur.fetchone() is None:
+            return None
+
+        cur.execute(
+            """
+            SELECT id, created_at, actor, action, field_path,
+                   old_value, new_value, details, request_id
+            FROM document_audit
+            WHERE document_id = %s
+            AND owner_id = %s
+            ORDER BY id
+            """,
+            (document_id, user_id),
+        )
+
+        rows = cur.fetchall()
+
+    return [AuditEntryOut(**row) for row in rows]

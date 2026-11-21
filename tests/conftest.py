@@ -138,3 +138,29 @@ def make_category(client: TestClient) -> Callable[..., dict]:
         return response.json()
 
     return _make
+
+
+@pytest.fixture
+def sql() -> Callable[..., list[tuple]]:
+    """Прямой запрос в тестовую базу: подготовить состояние, которого нет в API, или
+    проверить, что осталось в таблицах. Изменения фиксируются сразу."""
+
+    def _run(query: str, params: tuple = ()) -> list[tuple]:
+        with psycopg.connect(DATABASE_URL) as conn:
+            cur = conn.execute(query, params)
+            return cur.fetchall() if cur.description else []
+
+    return _run
+
+
+@pytest.fixture
+def make_document(client: TestClient) -> Callable[..., dict]:
+    def _make(type="receipt", fields=None, lines=None):
+        response = client.post(
+            "/documents",
+            json={"type": type, "fields": fields or {}, "lines": lines or []},
+        )
+        assert response.status_code == 201
+        return response.json()
+
+    return _make

@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AwareDatetime,
@@ -9,6 +10,15 @@ from pydantic import (
     Field,
     computed_field,
     field_validator,
+)
+
+from documents import (
+    STATUS_NAMES,
+    ReceiptFields,
+    ReceiptLine,
+    Status,
+    Z2Fields,
+    Z2Line,
 )
 
 
@@ -129,3 +139,89 @@ class ReceiptTextIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     text: str = Field(min_length=10, max_length=5000)
+
+
+# ItemIn и ReceiptIn остаются только ради llm.py и cache.py: их заменит этап 4.
+# Документы вводятся и читаются через модели ниже.
+
+
+class ReceiptDocumentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["receipt"]
+    fields: ReceiptFields = Field(default_factory=ReceiptFields)
+    lines: list[ReceiptLine] = Field(default_factory=list, max_length=500)
+
+
+class Z2DocumentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["z2"]
+    fields: Z2Fields = Field(default_factory=Z2Fields)
+    lines: list[Z2Line] = Field(default_factory=list, max_length=500)
+
+
+DocumentIn = Annotated[ReceiptDocumentIn | Z2DocumentIn, Field(discriminator="type")]
+
+
+class FieldValueOut(BaseModel):
+    value: Any
+    confidence: float | None
+    source: str | None
+
+
+class LineOut(BaseModel):
+    id: int
+    position: int
+    fields: dict[str, FieldValueOut]
+
+
+class CheckOut(BaseModel):
+    code: str
+    result: str
+    message: str | None
+    fields: list[str]
+
+
+class PageOut(BaseModel):
+    page_number: int
+    ocr_engine: str | None
+    warnings: list[str]
+
+
+class DocumentOut(BaseModel):
+    id: int
+    type: str
+    status: Status
+    source: str
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    confirmed_at: datetime | None
+    warnings_count: int
+    fields: dict[str, FieldValueOut]
+    lines: list[LineOut]
+    checks: list[CheckOut] = Field(default_factory=list)
+    pages: list[PageOut] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def status_name(self) -> str:
+        return STATUS_NAMES[self.status]
+
+
+class DocumentListOut(BaseModel):
+    items: list[DocumentOut]
+    total_count: int
+
+
+class AuditEntryOut(BaseModel):
+    id: int
+    created_at: datetime
+    actor: str
+    action: str
+    field_path: str | None
+    old_value: Any
+    new_value: Any
+    details: Any
+    request_id: str | None
