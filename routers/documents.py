@@ -12,6 +12,7 @@ from fastapi.exceptions import RequestValidationError
 
 from db import (
     apply_patch,
+    delete_document,
     fetch_audit,
     fetch_document,
     fetch_documents,
@@ -241,3 +242,35 @@ def edit_document(
         raise RuntimeError("документ не найден сразу после изменения")
 
     return updated
+
+
+@router.delete(
+    "/documents/{document_id}",
+    status_code=204,
+    responses={404: {"description": "документ не найден"}},
+)
+def remove_document(
+    document_id: int, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> None:
+    with pool.connection() as conn:
+        # Блокировка нужна, чтобы снимок в журнале не разошёлся с документом, если его
+        # в этот момент правят в другом окне.
+        if lock_document(conn=conn, document_id=document_id, user_id=user_id) is None:
+            raise HTTPException(status_code=404, detail="документ не найден")
+
+        bind_log_context(document_id=document_id)
+
+        document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+        if document is None:
+            raise RuntimeError("документ исчез под блокировкой")
+
+        delete_document(conn=conn, document_id=document_id, user_id=user_id)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="deleted",
+            document_id=document_id,
+            details=document.snapshot(),
+        )

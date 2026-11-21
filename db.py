@@ -814,3 +814,15 @@ def apply_patch(
                 for position, record in plan.insert_lines
             ],
         )
+
+
+def delete_document(conn: psycopg.Connection, document_id: int, user_id: int) -> bool:
+    """Удаляет документ вместе со строками, страницами и проверками (ON DELETE CASCADE).
+    Журнал не удаляется: у него нет внешнего ключа на documents."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM documents WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        )
+
+        return cur.rowcount == 1

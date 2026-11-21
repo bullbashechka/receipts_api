@@ -209,6 +209,29 @@ class DocumentOut(BaseModel):
     def status_name(self) -> str:
         return STATUS_NAMES[self.status]
 
+    def snapshot(self) -> dict[str, Any]:
+        """Документ целиком и только с заполненными полями: для журнала при удалении, чтобы
+        удалённый документ можно было восстановить вручную."""
+
+        def filled(fields: dict[str, FieldValueOut]) -> dict[str, Any]:
+            return {
+                code: item.model_dump()
+                for code, item in fields.items()
+                if item.value is not None
+            }
+
+        return {
+            "type": self.type,
+            "status": self.status.value,
+            "source": self.source,
+            "version": self.version,
+            "fields": filled(self.fields),
+            "lines": [
+                {"position": line.position, "fields": filled(line.fields)}
+                for line in self.lines
+            ],
+        }
+
 
 class DocumentListOut(BaseModel):
     items: list[DocumentOut]
