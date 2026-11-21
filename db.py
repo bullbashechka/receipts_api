@@ -894,3 +894,45 @@ def transition_status(
         raise DocumentNotFoundError(document_id)
 
     raise StatusConflictError(Status(row["status"]))
+
+
+def fetch_document_stats(
+    conn: psycopg.Connection,
+    user_id: int,
+    period_start: datetime | None,
+    period_end: datetime | None,
+    include_unverified: bool,
+) -> list[Stat]:
+    """Расходы по категориям: сумма строк чеков за период по дате чека.
+
+    Начало периода входит, конец нет. Считаются подтверждённые чеки, а с include_unverified
+    ещё и те, что ждут проверки. Строки без суммы не считаются. Скидка на позицию уже учтена
+    в сумме строки, скидка на весь чек по категориям не раскладывается."""
+    statuses = [Status.VERIFIED.value]
+    if include_unverified:
+        statuses.append(Status.NEEDS_REVIEW.value)
+
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT c.name AS category_name,
+                   sum(l.amount) AS total_expenses,
+                   count(l.id) AS items_count
+            FROM document_lines l
+            JOIN documents d ON l.document_id = d.id
+            LEFT JOIN categories c ON l.category_id = c.id
+            WHERE d.user_id = %s
+            AND d.type = 'receipt'
+            AND d.status = ANY(%s)
+            AND l.amount IS NOT NULL
+            AND (%s::timestamptz IS NULL OR d.issued_at >= %s)
+            AND (%s::timestamptz IS NULL OR d.issued_at < %s)
+            GROUP BY c.name
+            ORDER BY sum(l.amount) DESC, c.name
+            """,
+            (user_id, statuses, period_start, period_start, period_end, period_end),
+        )
+
+        rows = cur.fetchall()
+
+    return [Stat(**row) for row in rows]

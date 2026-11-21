@@ -9,12 +9,14 @@ from typing import Annotated, Literal
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
+from pydantic import AwareDatetime
 
 from db import (
     apply_patch,
     delete_document,
     fetch_audit,
     fetch_document,
+    fetch_document_stats,
     fetch_documents,
     fetch_line_states,
     lock_document,
@@ -43,6 +45,7 @@ from models import (
     DocumentListOut,
     DocumentOut,
     DocumentPatch,
+    Stat,
 )
 
 router = APIRouter()
@@ -127,6 +130,32 @@ def list_documents(
     with pool.connection() as conn:
         return fetch_documents(
             conn=conn, user_id=user_id, doc_type=doc_type, limit=limit, offset=offset
+        )
+
+
+@router.get(
+    "/documents/stats", responses={422: {"description": "указан неверный период"}}
+)
+def list_documents_stats(
+    user_id: Annotated[int, Depends(get_current_user_id)],
+    period_start: AwareDatetime | None = None,
+    period_end: AwareDatetime | None = None,
+    include_unverified: bool = False,
+) -> list[Stat]:
+    if (
+        period_start is not None
+        and period_end is not None
+        and period_end < period_start
+    ):
+        raise HTTPException(status_code=422, detail="указан неверный период")
+
+    with pool.connection() as conn:
+        return fetch_document_stats(
+            conn=conn,
+            user_id=user_id,
+            period_start=period_start,
+            period_end=period_end,
+            include_unverified=include_unverified,
         )
 
 
