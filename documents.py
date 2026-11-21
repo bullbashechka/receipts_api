@@ -9,9 +9,10 @@ NUMERIC(15,3), INTEGER, текст без NUL), поэтому значение,
 """
 
 import re
+from collections.abc import Iterable
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import (
     AfterValidator,
@@ -225,3 +226,22 @@ REQUIRED_LINE: dict[str, set[str]] = {
     "receipt": {"name", "amount"},
     "z2": {"line_no", "name", "qty_released", "price", "amount_with_vat"},
 }
+
+
+class _HasPeriod(Protocol):
+    @property
+    def valid_from(self) -> date | None: ...
+
+    @property
+    def valid_to(self) -> date | None: ...
+
+
+def active_vat_rates[T: _HasPeriod](rates: Iterable[T], on_date: date) -> list[T]:
+    """Ставки, действующие на дату. Обе границы периода включительно, пустая граница
+    означает «без ограничения»."""
+    return [
+        rate
+        for rate in rates
+        if (rate.valid_from is None or rate.valid_from <= on_date)
+        and (rate.valid_to is None or on_date <= rate.valid_to)
+    ]

@@ -7,7 +7,7 @@ from config import LOG_LEVEL
 from deps import llm_client, pool
 from logging_setup import setup_logging
 from middleware import RequestContextMiddleware
-from routers import auth, categories, receipts, system
+from routers import auth, categories, receipts, system, vat_rates
 
 setup_logging(service="api", level=LOG_LEVEL)
 
@@ -29,3 +29,4 @@ app.include_router(system.router)
 app.include_router(auth.router)
 app.include_router(categories.router)
 app.include_router(receipts.router)
+app.include_router(vat_rates.router)

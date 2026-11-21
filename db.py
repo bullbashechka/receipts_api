@@ -1,11 +1,19 @@
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 import psycopg
 from psycopg.rows import dict_row
 
-from models import CategoryOut, ItemOut, ReceiptOut, Stat, UserLoginOut, UserOut
+from models import (
+    CategoryOut,
+    ItemOut,
+    ReceiptOut,
+    Stat,
+    UserLoginOut,
+    UserOut,
+    VatRateOut,
+)
 
 
 def save_receipt(
@@ -368,3 +376,45 @@ def pop_refresh_token(conn: psycopg.Connection, token_hash: str) -> int | None:
         return None
 
     return fetched_row["user_id"]
+
+
+def fetch_vat_rates(conn: psycopg.Connection) -> list[VatRateOut]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT code, name, percent, valid_from, valid_to
+            FROM vat_rates
+            ORDER BY percent DESC NULLS LAST, code
+            """
+        )
+        rows = cur.fetchall()
+
+    return [VatRateOut(**row) for row in rows]
+
+
+def save_vat_rate(
+    conn: psycopg.Connection,
+    code: str,
+    name: str,
+    percent: Decimal | None,
+    valid_from: date | None,
+    valid_to: date | None,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO vat_rates (code, name, percent, valid_from, valid_to)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (code, name, percent, valid_from, valid_to),
+        )
+
+
+def close_vat_rate(conn: psycopg.Connection, code: str, valid_to: date) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE vat_rates SET valid_to = %s WHERE code = %s",
+            (valid_to, code),
+        )
+
+        return cur.rowcount == 1

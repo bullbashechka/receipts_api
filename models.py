@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from pydantic import (
@@ -46,6 +46,14 @@ class UserOut(BaseModel):
 class CategoryOut(BaseModel):
     id: int
     name: str
+
+
+class VatRateOut(BaseModel):
+    code: str
+    name: str
+    percent: Decimal | None
+    valid_from: date | None
+    valid_to: date | None
 
 
 class Stat(BaseModel):
