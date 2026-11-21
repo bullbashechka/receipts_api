@@ -86,59 +86,15 @@ class ItemIn(BaseModel):
     category_id: int | None = Field(default=None, gt=0)
 
 
-class ItemOut(BaseModel):
-    name: str
-    price: Decimal
-    category_name: str | None
+class ReceiptIn(BaseModel):
+    """Результат разбора текста чека. Нужен llm.py и cache.py до этапа 4."""
 
-
-class ReceiptBase(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     shop: str | None = Field(default=None, max_length=200)
     total: Decimal | None = Field(default=None, ge=0)
     purchased_at: AwareDatetime | None = None
-
-
-class ReceiptIn(ReceiptBase):
     items: list[ItemIn] = Field(min_length=1)
-
-
-class ReceiptPatch(ReceiptBase):
-    items: list[ItemIn] | None = Field(min_length=1, default=None)
-
-    @field_validator("items", "purchased_at")
-    @classmethod
-    def not_null_fields(cls, value):
-        if value is None:
-            raise ValueError("поле не может быть пустым")
-        return value
-
-
-class ReceiptOut(BaseModel):
-    id: int
-    shop: str | None
-    total: Decimal | None
-    purchased_at: datetime
-    items: list[ItemOut]
-
-    @computed_field
-    @property
-    def calculated_total(self) -> Decimal:
-        return sum((item.price for item in self.items), Decimal(0))
-
-    @computed_field
-    @property
-    def discrepancy(self) -> Decimal | None:
-        if self.total is None:
-            return None
-
-        return self.calculated_total - self.total
-
-
-class ReceiptTextIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    text: str = Field(min_length=10, max_length=5000)
 
 
 # ItemIn и ReceiptIn остаются только ради llm.py и cache.py: их заменит этап 4.

@@ -37,7 +37,7 @@ def client() -> Iterator[TestClient]:
 def clean_db() -> Iterator[None]:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute(
-            "TRUNCATE items, receipts, documents, document_audit, categories, users "
+            "TRUNCATE documents, document_audit, categories, users "
             "RESTART IDENTITY CASCADE"
         )
     yield
@@ -102,28 +102,6 @@ def default_user(
     client.headers.update(create_user_and_return_auth())
     yield
     client.headers.pop("Authorization", None)
-
-
-@pytest.fixture
-def make_receipt(client: TestClient) -> Callable[..., dict]:
-    def _make(shop="Тест", total=100, items=None, purchased_at=None):
-
-        if items is None:
-            items = [{"name": "товар", "price": 100}]
-
-        response = client.post(
-            "/receipts",
-            json={
-                "shop": shop,
-                "total": total,
-                "items": items,
-                "purchased_at": purchased_at,
-            },
-        )
-        assert response.status_code == 201
-        return response.json()
-
-    return _make
 
 
 @pytest.fixture
