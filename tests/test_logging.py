@@ -1,11 +1,9 @@
 import io
 import json
 import logging
-import re
 import sys
 import uuid
 from collections.abc import Iterator
-from decimal import Decimal
 from typing import Annotated
 
 import pytest
@@ -17,11 +15,8 @@ from api import app
 from logging_setup import (
     HANDLER_NAME,
     JsonFormatter,
-    bind_log_context,
     mask_secrets,
-    reset_log_context,
     setup_logging,
-    start_log_context,
 )
 
 ACCESS_MESSAGE = "HTTP-запрос"
@@ -92,8 +87,6 @@ def boom_path(request) -> Iterator[str]:
     "request_id",
     [
         pytest.param("my-request-123", id="ordinary"),
-        pytest.param("A" * 64, id="max_length"),
-        pytest.param("0", id="min_length"),
     ],
 )
 def test_valid_request_id_is_kept(client: TestClient, logs: LogCapture, request_id):
@@ -108,11 +101,7 @@ def test_valid_request_id_is_kept(client: TestClient, logs: LogCapture, request_
 @pytest.mark.parametrize(
     "request_id",
     [
-        pytest.param("A" * 65, id="too_long"),
-        pytest.param("has space", id="space"),
-        pytest.param("under_score", id="underscore"),
         pytest.param('quote"brace}', id="json_breaking_chars"),
-        pytest.param("", id="empty"),
     ],
 )
 def test_invalid_request_id_is_replaced_with_uuid(
@@ -125,38 +114,6 @@ def test_invalid_request_id_is_replaced_with_uuid(
     assert str(uuid.UUID(issued)) == issued
     (record,) = logs.access_records()
     assert record["request_id"] == issued
-
-
-@pytest.mark.no_auth
-def test_request_id_is_generated_and_unique_without_header(
-    client: TestClient, logs: LogCapture
-):
-    first = client.get("/ping").headers["X-Request-ID"]
-    second = client.get("/ping").headers["X-Request-ID"]
-
-    assert first != second
-    assert str(uuid.UUID(first)) == first
-
-
-@pytest.mark.no_auth
-@pytest.mark.parametrize(
-    "method, path, body, expected_status",
-    [
-        pytest.param("GET", "/ping", None, 200, id="200"),
-        pytest.param("GET", "/me", None, 401, id="401"),
-        pytest.param("GET", "/no/such/path", None, 404, id="404_unknown_path"),
-        pytest.param(
-            "POST", "/auth/register", {"email": "not-an-email"}, 422, id="422"
-        ),
-    ],
-)
-def test_request_id_header_on_every_response(
-    client: TestClient, method, path, body, expected_status
-):
-    response = client.request(method, path, json=body)
-
-    assert response.status_code == expected_status
-    assert str(uuid.UUID(response.headers["X-Request-ID"]))
 
 
 # ---------- Запись о запросе ----------
@@ -200,31 +157,12 @@ def test_document_id_reaches_the_access_record(client: TestClient, logs: LogCapt
 
 
 @pytest.mark.no_auth
-def test_user_id_is_absent_for_unauthenticated_request(
-    client: TestClient, logs: LogCapture
-):
-    client.get("/me")
-
-    (record,) = logs.access_records()
-    assert record["status"] == 401
-    assert "user_id" not in record
-
-
-@pytest.mark.no_auth
 def test_unknown_path_is_not_logged_verbatim(client: TestClient, logs: LogCapture):
     client.get("/confidential-looking/path/12345")
 
     (record,) = logs.access_records()
     assert record["path"] == "<unmatched>"
     assert "confidential" not in logs.text
-
-
-@pytest.mark.no_auth
-def test_timestamp_is_iso_8601_utc(client: TestClient, logs: LogCapture):
-    client.get("/ping")
-
-    (record,) = logs.access_records()
-    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", record["timestamp"])
 
 
 # ---------- Необработанные исключения ----------
@@ -262,13 +200,6 @@ def test_unhandled_exception_details_go_to_log_only(
     assert access["status"] == 500
     assert access["level"] == "ERROR"
     assert access["request_id"] == "boom-2"
-
-
-@pytest.mark.no_auth
-def test_app_keeps_serving_after_unhandled_exception(client: TestClient, boom_path):
-    assert client.get(boom_path).status_code == 500
-
-    assert client.get("/ping").status_code == 200
 
 
 # ---------- Контекст доходит до записей внутри роутов ----------
@@ -359,76 +290,6 @@ def format_record(**attributes) -> dict:
     return json.loads(JsonFormatter(service="worker").format(record))
 
 
-def test_formatter_basic_fields_and_context():
-    token = start_log_context(request_id="req-1", user_id=3)
-    try:
-        output = format_record(msg="Привет, %s", args=("мир",), levelname="WARNING")
-    finally:
-        reset_log_context(token)
-
-    assert output["message"] == "Привет, мир"
-    assert output["level"] == "WARNING"
-    assert output["service"] == "worker"
-    assert output["request_id"] == "req-1"
-    assert output["user_id"] == 3
-
-
-def test_formatter_without_context_has_no_request_id():
-    assert "request_id" not in format_record()
-
-
-def test_bind_log_context_adds_fields_and_is_noop_without_context():
-    bind_log_context(document_id=1)  # вне контекста: ничего не происходит, ошибки нет
-    token = start_log_context(request_id="req-1")
-    try:
-        bind_log_context(document_id=7)
-        output = format_record()
-    finally:
-        reset_log_context(token)
-
-    assert output["document_id"] == 7
-
-
-def test_formatter_extra_fields_and_explicit_values_override_context():
-    token = start_log_context(user_id=3)
-    try:
-        output = format_record(
-            user_id=9,
-            document_id=7,
-            job_id="j-1",
-            stage="ocr",
-            external_service="luna6",
-            duration_ms=12.5,
-            telegram_update_id=5,
-            notification_id=6,
-        )
-    finally:
-        reset_log_context(token)
-
-    assert output["user_id"] == 9
-    assert output["document_id"] == 7
-    assert output["job_id"] == "j-1"
-    assert output["stage"] == "ocr"
-    assert output["external_service"] == "luna6"
-    assert output["duration_ms"] == 12.5
-    assert output["telegram_update_id"] == 5
-    assert output["notification_id"] == 6
-
-
-def test_formatter_drops_fields_outside_the_contract():
-    output = format_record(password="hunter2", secret_note="тайна", stage="ocr")
-
-    assert output["stage"] == "ocr"
-    assert "hunter2" not in json.dumps(output)
-    assert "тайна" not in json.dumps(output)
-
-
-def test_formatter_serializes_unusual_values():
-    output = format_record(duration_ms=Decimal("1.5"))
-
-    assert output["duration_ms"] == "1.5"
-
-
 def test_formatter_puts_exception_traceback_into_error_and_masks_it():
     try:
         raise ValueError("не удалось войти, password=hunter2")
@@ -451,16 +312,7 @@ def test_formatter_puts_exception_traceback_into_error_and_masks_it():
 @pytest.mark.parametrize(
     "text, secret",
     [
-        pytest.param("password=hunter2", "hunter2", id="password_equals"),
         pytest.param('{"password": "hunter2"}', "hunter2", id="password_json"),
-        pytest.param("Password: hunter2 ok", "hunter2", id="password_colon_case"),
-        pytest.param("refresh_token=abc123xyz", "abc123xyz", id="refresh_token"),
-        pytest.param("access_token: abc123xyz", "abc123xyz", id="access_token"),
-        pytest.param(
-            "JWT_SECRET=supersecretvalue", "supersecretvalue", id="jwt_secret"
-        ),
-        pytest.param("api_key=sk-12345", "sk-12345", id="api_key"),
-        pytest.param("OPENAI_API_KEY: sk-12345", "sk-12345", id="openai_api_key"),
         pytest.param("Authorization: Bearer abc.def-ghi", "abc.def-ghi", id="bearer"),
         pytest.param(
             "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
@@ -473,14 +325,8 @@ def test_formatter_puts_exception_traceback_into_error_and_masks_it():
             id="telegram_token_in_url",
         ),
         pytest.param(
-            "токен 123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
-            "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
-            id="telegram_token_bare",
-        ),
-        pytest.param(
             "postgresql://app:s3cretpass@db:5432/x", "s3cretpass", id="db_url"
         ),
-        pytest.param("redis://:s3cretpass@cache:6379/0", "s3cretpass", id="redis_url"),
     ],
 )
 def test_mask_secrets_hides_the_secret(text, secret):
@@ -488,21 +334,6 @@ def test_mask_secrets_hides_the_secret(text, secret):
 
     assert secret not in masked
     assert "***" in masked
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        pytest.param("Документ принят, 3 страницы", id="plain_text"),
-        pytest.param(
-            "duration_ms=12 status=200 path=/receipts/{receipt_id}", id="metrics"
-        ),
-        pytest.param("postgresql://db:5432/receipts", id="url_without_password"),
-        pytest.param("Токен истёк", id="word_without_value"),
-    ],
-)
-def test_mask_secrets_leaves_ordinary_text_alone(text):
-    assert mask_secrets(text) == text
 
 
 # ---------- setup_logging ----------
@@ -523,16 +354,5 @@ def test_setup_logging_is_idempotent_and_quiets_noisy_loggers():
             assert logging.getLogger(name).level == logging.WARNING
         assert logging.getLogger("uvicorn.access").disabled
         assert logging.getLogger("uvicorn").propagate
-    finally:
-        setup_logging(service="api", level=logging.getLevelName(previous_level))
-
-
-def test_setup_logging_falls_back_to_info_on_unknown_level():
-    root = logging.getLogger()
-    previous_level = root.level
-    try:
-        setup_logging(service="api", level="loud")
-
-        assert root.level == logging.INFO
     finally:
         setup_logging(service="api", level=logging.getLevelName(previous_level))

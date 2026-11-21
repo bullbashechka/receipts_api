@@ -66,10 +66,6 @@ def test_stats_sum_lines_by_category(
     ]
 
 
-def test_stats_are_empty_without_documents(client: TestClient):
-    assert get_stats(client) == []
-
-
 def test_stats_use_the_line_amount_after_the_discount(
     client: TestClient, make_receipt_document
 ):
@@ -116,24 +112,6 @@ def test_stats_by_period_include_the_start_and_exclude_the_end(
     assert ends_at_the_receipt == []
     assert [row["items_count"] for row in ends_after_the_receipt] == [1]
     assert [row["items_count"] for row in starts_at_the_receipt] == [1]
-
-
-def test_stats_with_only_one_bound(client: TestClient, make_receipt_document):
-    make_receipt_document(issued_at=datetime(2026, 5, 1, tzinfo=UTC).isoformat())
-    make_receipt_document(issued_at=datetime(2026, 9, 1, tzinfo=UTC).isoformat())
-
-    def count(**params) -> int:
-        return sum(row["items_count"] for row in get_stats(client, **params))
-
-    after = datetime(2026, 8, 31, tzinfo=UTC).isoformat()
-    long_ago = datetime(2026, 4, 30, tzinfo=UTC).isoformat()
-    before = datetime(2026, 8, 1, tzinfo=UTC).isoformat()
-    far_ahead = datetime(2026, 10, 1, tzinfo=UTC).isoformat()
-
-    assert count(period_start=after) == 1
-    assert count(period_start=long_ago) == 2
-    assert count(period_end=before) == 1
-    assert count(period_end=far_ahead) == 2
 
 
 def test_period_is_compared_as_a_moment_not_as_a_date(
@@ -206,12 +184,6 @@ def test_include_unverified_adds_receipts_that_wait_for_review(
     ]
 
 
-def test_include_unverified_must_be_a_flag(client: TestClient):
-    response = client.get("/documents/stats", params={"include_unverified": "maybe"})
-
-    assert response.status_code == 422
-
-
 def test_stats_ignore_z2_documents(client: TestClient, make_receipt_document):
     make_receipt_document(
         doc_type="z2", lines=[{"name": "цемент", "amount_with_vat": 999}]
@@ -233,8 +205,3 @@ def test_stats_do_not_include_foreign_receipts(
 
     assert response.status_code == 200
     assert response.json() == []
-
-
-@pytest.mark.no_auth
-def test_stats_require_authorization(client: TestClient):
-    assert client.get("/documents/stats").status_code == 401

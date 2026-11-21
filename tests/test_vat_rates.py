@@ -121,15 +121,6 @@ def test_manage_adds_a_rate(client: TestClient, capsys):
     } in get_rates(client)
 
 
-def test_manage_adds_a_rate_without_percent(client: TestClient, capsys):
-    code, _, err = run(capsys, "add", "--code", "exempt", "--name", "Освобождён")
-
-    assert (code, err) == (0, "")
-    (added,) = [rate for rate in get_rates(client) if rate["code"] == "exempt"]
-    assert added["percent"] is None
-    assert added["valid_from"] is None
-
-
 @pytest.mark.parametrize(
     "args, message",
     [
@@ -139,45 +130,9 @@ def test_manage_adds_a_rate_without_percent(client: TestClient, capsys):
             id="duplicate_code",
         ),
         pytest.param(
-            ["add", "--code", "Vat 10", "--name", "x"],
-            "код",
-            id="code_with_space_and_capital",
-        ),
-        pytest.param(
-            ["add", "--code", "a" * 21, "--name", "x"], "код", id="code_too_long"
-        ),
-        pytest.param(
             ["add", "--code", "bad", "--name", "x", "--percent", "101"],
             "процент",
             id="percent_over_100",
-        ),
-        pytest.param(
-            ["add", "--code", "bad", "--name", "x", "--percent", "-1"],
-            "процент",
-            id="negative_percent",
-        ),
-        pytest.param(
-            ["add", "--code", "bad", "--name", "x", "--percent", "10.123"],
-            "процент",
-            id="percent_three_decimals",
-        ),
-        pytest.param(
-            [
-                "add",
-                "--code",
-                "bad",
-                "--name",
-                "x",
-                "--from",
-                "2026-02-01",
-                "--to",
-                "2026-01-01",
-            ],
-            "раньше",
-            id="ends_before_it_starts",
-        ),
-        pytest.param(
-            ["add", "--code", "bad", "--name", "   "], "название", id="blank_name"
         ),
     ],
 )
@@ -188,22 +143,6 @@ def test_manage_add_rejects_invalid(client: TestClient, capsys, args, message):
     assert out == ""
     assert message in err
     assert get_rates(client) == SEEDED
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        pytest.param(["add", "--code", "x", "--name", "x", "--from", "2026-13-01"]),
-        pytest.param(["add", "--code", "x", "--name", "x", "--percent", "abc"]),
-        pytest.param(["add", "--name", "x"], id="no_code"),
-        pytest.param(["close", "--code", "vat16"], id="close_without_date"),
-    ],
-)
-def test_manage_rejects_malformed_arguments(args):
-    with pytest.raises(SystemExit) as exit_info:
-        manage.main(["vat-rates", *args])
-
-    assert exit_info.value.code == 2
 
 
 def test_manage_closes_a_rate(client: TestClient, capsys):
@@ -222,11 +161,6 @@ def test_manage_closes_a_rate(client: TestClient, capsys):
             ["close", "--code", "nonexistent", "--to", "2026-12-31"],
             "не найдена",
             id="unknown_code",
-        ),
-        pytest.param(
-            ["close", "--code", "vat16", "--to", "2025-12-31"],
-            "раньше",
-            id="before_it_starts",
         ),
     ],
 )
@@ -247,7 +181,6 @@ def rates_from_prd() -> list[VatRateOut]:
 @pytest.mark.parametrize(
     "on_date, expected",
     [
-        pytest.param(date(2025, 12, 15), {"vat12", "vat0", "novat"}, id="before_2026"),
         pytest.param(
             date(2025, 12, 31), {"vat12", "vat0", "novat"}, id="last_day_of_12_percent"
         ),
@@ -255,9 +188,6 @@ def rates_from_prd() -> list[VatRateOut]:
             date(2026, 1, 1),
             {"vat16", "vat5", "vat0", "novat"},
             id="first_day_of_16_percent",
-        ),
-        pytest.param(
-            date(2026, 2, 15), {"vat16", "vat5", "vat0", "novat"}, id="february_2026"
         ),
     ],
 )

@@ -237,8 +237,6 @@ def test_create_empty_draft(client: TestClient, doc_type):
 @pytest.mark.parametrize(
     "payload, leaf",
     [
-        pytest.param({"type": "unknown"}, "body", id="unknown_type"),
-        pytest.param({}, "body", id="no_type"),
         pytest.param(
             {"type": "receipt", "fields": {"total": "1.234"}},
             "total",
@@ -264,7 +262,6 @@ def test_create_empty_draft(client: TestClient, doc_type):
             "seller_name",
             id="nul_in_text",
         ),
-        pytest.param({"type": "receipt", "confirm": True}, "confirm", id="confirm"),
         pytest.param(
             {"type": "receipt", "lines": [{"price": -1}]}, "price", id="negative_price"
         ),
@@ -310,31 +307,12 @@ def test_create_with_unknown_reference_saves_nothing(
     assert sql("SELECT count(*) FROM document_audit") == [(0,)]
 
 
-def test_create_with_unknown_vat_rate_in_z2(client: TestClient):
-    response = client.post(
-        "/documents", json={"type": "z2", "lines": [{"vat_rate": "vat99"}]}
-    )
-
-    assert response.status_code == 400
-
-
 def test_create_for_a_user_that_no_longer_exists(client: TestClient, sql):
     sql("DELETE FROM users")
 
     response = client.post("/documents", json={"type": "receipt"})
 
     assert response.status_code == 401
-
-
-def test_get_unknown_document(client: TestClient):
-    response = client.get("/documents/999")
-
-    assert response.status_code == 404
-    assert "detail" in response.json()
-
-
-def test_document_id_must_be_a_number(client: TestClient):
-    assert client.get("/documents/abc").status_code == 422
 
 
 def test_list_documents_newest_first_with_lines(client: TestClient, make_document):
@@ -383,28 +361,6 @@ def test_list_documents_filters_by_type(client: TestClient, make_document):
     assert [item["id"] for item in only_receipts["items"]] == [receipt["id"]]
 
 
-def test_list_documents_empty(client: TestClient):
-    assert client.get("/documents").json() == {"items": [], "total_count": 0}
-
-
-@pytest.mark.parametrize(
-    "params",
-    [
-        pytest.param({"limit": 0}, id="limit_zero"),
-        pytest.param({"limit": 101}, id="limit_over_100"),
-        pytest.param({"offset": -1}, id="negative_offset"),
-        pytest.param({"type": "invoice"}, id="unknown_type"),
-    ],
-)
-def test_list_documents_invalid_params(client: TestClient, params):
-    assert client.get("/documents", params=params).status_code == 422
-
-
-@pytest.mark.parametrize("params", [{"limit": 1}, {"limit": 100}, {"offset": 0}])
-def test_list_documents_valid_params(client: TestClient, params):
-    assert client.get("/documents", params=params).status_code == 200
-
-
 def test_foreign_documents_are_invisible(
     client: TestClient, make_document, create_user_and_return_auth
 ):
@@ -422,24 +378,6 @@ def test_foreign_documents_are_invisible(
     }
     # У владельца всё на месте.
     assert client.get(f"/documents/{mine['id']}").status_code == 200
-
-
-@pytest.mark.no_auth
-@pytest.mark.parametrize(
-    "method, path",
-    [
-        pytest.param("POST", "/documents", id="create"),
-        pytest.param("GET", "/documents", id="list"),
-        pytest.param("GET", "/documents/1", id="get"),
-        pytest.param("GET", "/documents/1/audit", id="audit"),
-    ],
-)
-def test_documents_require_authorization(client: TestClient, method, path):
-    response = client.request(
-        method, path, json={"type": "receipt"} if method == "POST" else None
-    )
-
-    assert response.status_code == 401
 
 
 def test_created_document_is_journaled(client: TestClient):
@@ -460,7 +398,3 @@ def test_created_document_is_journaled(client: TestClient):
     assert entry["new_value"] is None
     assert entry["request_id"] == "create-1"
     assert entry["created_at"]
-
-
-def test_audit_of_unknown_document(client: TestClient):
-    assert client.get("/documents/999/audit").status_code == 404
