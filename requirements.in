@@ -1,0 +1,20 @@
+# Прямые зависимости приложения. Менять только здесь, затем запускать ./scripts/lock.sh:
+# он пересоберёт requirements.txt со всеми транзитивными версиями и хэшами.
+fastapi[standard-no-fastapi-cloud-cli]==0.141.1
+psycopg[binary,pool]==3.3.5
+pydantic[email]==2.13.5
+alembic==1.20.0
+python-dotenv==1.2.3
+redis==8.1.0
+argon2-cffi==25.1.0
+pyjwt==2.15.1
+
+# Импортируются в коде напрямую, раньше попадали в окружение только транзитивно:
+# httpx (llm.py), sqlalchemy (migrations/env.py), uvicorn (запуск в Docker).
+httpx>=0.28,<1
+sqlalchemy>=2.0,<3
+uvicorn[standard]>=0.54,<1
+
+# Часовые пояса для APP_TIMEZONE: в python:3.12-slim системной базы нет, zoneinfo без неё
+# не находит ни одного пояса. Версия закреплена lock-файлом: в старых базах Алматы это UTC+6.
+tzdata

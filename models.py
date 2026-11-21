@@ -1,5 +1,6 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     AwareDatetime,
@@ -9,6 +10,15 @@ from pydantic import (
     Field,
     computed_field,
     field_validator,
+)
+
+from documents import (
+    STATUS_NAMES,
+    ReceiptFields,
+    ReceiptLine,
+    Status,
+    Z2Fields,
+    Z2Line,
 )
 
 
@@ -48,6 +58,14 @@ class CategoryOut(BaseModel):
     name: str
 
 
+class VatRateOut(BaseModel):
+    code: str
+    name: str
+    percent: Decimal | None
+    valid_from: date | None
+    valid_to: date | None
+
+
 class Stat(BaseModel):
     category_name: str | None
     total_expenses: Decimal
@@ -68,56 +86,141 @@ class ItemIn(BaseModel):
     category_id: int | None = Field(default=None, gt=0)
 
 
-class ItemOut(BaseModel):
-    name: str
-    price: Decimal
-    category_name: str | None
+class ReceiptIn(BaseModel):
+    """Результат разбора текста чека. Нужен llm.py и cache.py до этапа 4."""
 
-
-class ReceiptBase(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     shop: str | None = Field(default=None, max_length=200)
     total: Decimal | None = Field(default=None, ge=0)
     purchased_at: AwareDatetime | None = None
-
-
-class ReceiptIn(ReceiptBase):
     items: list[ItemIn] = Field(min_length=1)
 
 
-class ReceiptPatch(ReceiptBase):
-    items: list[ItemIn] | None = Field(min_length=1, default=None)
-
-    @field_validator("items", "purchased_at")
-    @classmethod
-    def not_null_fields(cls, value):
-        if value is None:
-            raise ValueError("поле не может быть пустым")
-        return value
+# ItemIn и ReceiptIn остаются только ради llm.py и cache.py: их заменит этап 4.
+# Документы вводятся и читаются через модели ниже.
 
 
-class ReceiptOut(BaseModel):
+class ReceiptDocumentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["receipt"]
+    fields: ReceiptFields = Field(default_factory=ReceiptFields)
+    lines: list[ReceiptLine] = Field(default_factory=list, max_length=500)
+
+
+class Z2DocumentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["z2"]
+    fields: Z2Fields = Field(default_factory=Z2Fields)
+    lines: list[Z2Line] = Field(default_factory=list, max_length=500)
+
+
+DocumentIn = Annotated[ReceiptDocumentIn | Z2DocumentIn, Field(discriminator="type")]
+
+
+class FieldValueOut(BaseModel):
+    value: Any
+    confidence: float | None
+    source: str | None
+
+
+class LineOut(BaseModel):
     id: int
-    shop: str | None
-    total: Decimal | None
-    purchased_at: datetime
-    items: list[ItemOut]
+    position: int
+    fields: dict[str, FieldValueOut]
+
+
+class CheckOut(BaseModel):
+    code: str
+    result: str
+    message: str | None
+    fields: list[str]
+
+
+class PageOut(BaseModel):
+    page_number: int
+    ocr_engine: str | None
+    warnings: list[str]
+
+
+class DocumentOut(BaseModel):
+    id: int
+    type: str
+    status: Status
+    source: str
+    version: int
+    created_at: datetime
+    updated_at: datetime
+    confirmed_at: datetime | None
+    warnings_count: int
+    fields: dict[str, FieldValueOut]
+    lines: list[LineOut]
+    checks: list[CheckOut] = Field(default_factory=list)
+    pages: list[PageOut] = Field(default_factory=list)
 
     @computed_field
     @property
-    def calculated_total(self) -> Decimal:
-        return sum((item.price for item in self.items), Decimal(0))
+    def status_name(self) -> str:
+        return STATUS_NAMES[self.status]
 
-    @computed_field
-    @property
-    def discrepancy(self) -> Decimal | None:
-        if self.total is None:
-            return None
+    def snapshot(self) -> dict[str, Any]:
+        """Документ целиком и только с заполненными полями: для журнала при удалении, чтобы
+        удалённый документ можно было восстановить вручную."""
 
-        return self.calculated_total - self.total
+        def filled(fields: dict[str, FieldValueOut]) -> dict[str, Any]:
+            return {
+                code: item.model_dump()
+                for code, item in fields.items()
+                if item.value is not None
+            }
+
+        return {
+            "type": self.type,
+            "status": self.status.value,
+            "source": self.source,
+            "version": self.version,
+            "fields": filled(self.fields),
+            "lines": [
+                {"position": line.position, "fields": filled(line.fields)}
+                for line in self.lines
+            ],
+        }
 
 
-class ReceiptTextIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+class DocumentListOut(BaseModel):
+    items: list[DocumentOut]
+    total_count: int
 
-    text: str = Field(min_length=10, max_length=5000)
+
+class AuditEntryOut(BaseModel):
+    id: int
+    created_at: datetime
+    actor: str
+    action: str
+    field_path: str | None
+    old_value: Any
+    new_value: Any
+    details: Any
+    request_id: str | None
+
+
+class DocumentPatch(BaseModel):
+    """Тело PATCH. Поля и строки проверяет documents.parse_patch: схема зависит от типа
+    документа, а он известен только после чтения документа."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    fields: dict[str, Any] | None = None
+    lines: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+
+
+class DocumentState(BaseModel):
+    """Документ под блокировкой: то, что нужно знать до правки."""
+
+    type: str
+    status: Status
+    version: int
+    fields: dict[str, Any]

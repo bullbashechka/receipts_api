@@ -1,5 +1,3 @@
-from logging.config import fileConfig
-
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
@@ -11,14 +9,32 @@ import os
 
 from dotenv import load_dotenv
 
+from logging_setup import setup_logging
+
 load_dotenv()
 
-config.set_main_option("sqlalchemy.url", os.environ["DATABASE_URL"])
 
-# Interpret the config file for Python logging.
-# This line sets up loggers basically.
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+def sqlalchemy_url(url: str) -> str:
+    """Адрес для SQLAlchemy с явным драйвером psycopg (v3).
+
+    Без суффикса SQLAlchemy 2.0 ищет psycopg2, которого в проекте нет.
+    """
+    for prefix in ("postgresql://", "postgres://"):
+        if url.startswith(prefix):
+            return "postgresql+psycopg://" + url[len(prefix) :]
+    return url
+
+
+# Знак % в значениях alembic.ini означает интерполяцию, поэтому его нужно удваивать.
+# Иначе пароль, закодированный в адресе (например, %40), роняет чтение конфига.
+config.set_main_option(
+    "sqlalchemy.url", sqlalchemy_url(os.environ["DATABASE_URL"]).replace("%", "%%")
+)
+
+# Логи миграций идут в том же JSON-формате, что и логи сервисов. fileConfig из alembic.ini
+# не используем: он отключает уже созданные логгеры приложения (в тестах и при запуске
+# миграций из кода) и сбрасывает их настройки.
+setup_logging(service="api", level=os.environ.get("LOG_LEVEL", "INFO"))
 
 # add your model's MetaData object here
 # for 'autogenerate' support

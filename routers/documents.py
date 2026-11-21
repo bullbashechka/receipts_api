@@ -1,0 +1,351 @@
+"""Роуты /documents: ручной ввод, чтение, список и журнал.
+
+Порядок важен: /documents/stats (задача 1.9) нужно объявлять раньше /documents/{document_id},
+иначе «stats» будет принят за номер документа.
+"""
+
+from typing import Annotated, Literal
+
+import psycopg
+from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
+from pydantic import AwareDatetime
+
+from db import (
+    apply_patch,
+    delete_document,
+    fetch_audit,
+    fetch_document,
+    fetch_document_stats,
+    fetch_documents,
+    fetch_line_states,
+    lock_document,
+    save_audit,
+    save_document,
+    transition_status,
+)
+from deps import get_current_user_id, pool
+from documents import (
+    STALE_VERSION_MESSAGE,
+    DocumentNotFoundError,
+    PatchError,
+    Status,
+    StatusConflictError,
+    new_fields,
+    new_line_record,
+    parse_patch,
+    plan_patch,
+    registry_columns,
+    unavailable_in_status,
+)
+from logging_setup import bind_log_context
+from models import (
+    AuditEntryOut,
+    DocumentIn,
+    DocumentListOut,
+    DocumentOut,
+    DocumentPatch,
+    Stat,
+)
+
+router = APIRouter()
+
+
+def foreign_key_error(error: psycopg.errors.ForeignKeyViolation) -> HTTPException:
+    """Какая ссылка не сошлась, видно по имени ограничения (как при создании чека)."""
+    match error.diag.constraint_name:
+        case "fk_documents_users":
+            return HTTPException(status_code=401, detail="пользователь не найден")
+        case "fk_document_lines_categories":
+            return HTTPException(
+                status_code=400, detail="указанной категории не существует"
+            )
+        case "fk_document_lines_vat_rates":
+            return HTTPException(
+                status_code=400, detail="указанной ставки НДС не существует"
+            )
+
+    raise error
+
+
+@router.post(
+    "/documents",
+    status_code=201,
+    responses={
+        400: {"description": "указанной категории или ставки НДС не существует"},
+        401: {"description": "пользователь не найден"},
+    },
+)
+def create_document(
+    payload: DocumentIn, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> DocumentOut:
+    fields = new_fields(payload.fields)
+    lines = [
+        new_line_record(payload.type, line, position)
+        for position, line in enumerate(payload.lines, start=1)
+    ]
+
+    with pool.connection() as conn:
+        try:
+            document_id = save_document(
+                conn=conn,
+                user_id=user_id,
+                doc_type=payload.type,
+                source="manual",
+                status=Status.NEEDS_REVIEW,
+                fields=fields,
+                registry=registry_columns(payload.type, fields),
+                lines=lines,
+            )
+        except psycopg.errors.ForeignKeyViolation as e:
+            raise foreign_key_error(e) from None
+
+        bind_log_context(document_id=document_id)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="created",
+            document_id=document_id,
+            details={"source": "manual"},
+        )
+
+        created = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if created is None:
+        raise RuntimeError("документ не найден сразу после создания")
+
+    return created
+
+
+@router.get("/documents")
+def list_documents(
+    user_id: Annotated[int, Depends(get_current_user_id)],
+    doc_type: Annotated[
+        Literal["receipt", "z2", "unknown"] | None, Query(alias="type")
+    ] = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> DocumentListOut:
+    with pool.connection() as conn:
+        return fetch_documents(
+            conn=conn, user_id=user_id, doc_type=doc_type, limit=limit, offset=offset
+        )
+
+
+@router.get(
+    "/documents/stats", responses={422: {"description": "указан неверный период"}}
+)
+def list_documents_stats(
+    user_id: Annotated[int, Depends(get_current_user_id)],
+    period_start: AwareDatetime | None = None,
+    period_end: AwareDatetime | None = None,
+    include_unverified: bool = False,
+) -> list[Stat]:
+    if (
+        period_start is not None
+        and period_end is not None
+        and period_end < period_start
+    ):
+        raise HTTPException(status_code=422, detail="указан неверный период")
+
+    with pool.connection() as conn:
+        return fetch_document_stats(
+            conn=conn,
+            user_id=user_id,
+            period_start=period_start,
+            period_end=period_end,
+            include_unverified=include_unverified,
+        )
+
+
+@router.get(
+    "/documents/{document_id}", responses={404: {"description": "документ не найден"}}
+)
+def get_document(
+    document_id: int, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> DocumentOut:
+    with pool.connection() as conn:
+        document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if document is None:
+        raise HTTPException(status_code=404, detail="документ не найден")
+
+    bind_log_context(document_id=document_id)
+
+    return document
+
+
+@router.get(
+    "/documents/{document_id}/audit",
+    responses={404: {"description": "документ не найден"}},
+)
+def get_document_audit(
+    document_id: int, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> list[AuditEntryOut]:
+    with pool.connection() as conn:
+        entries = fetch_audit(conn=conn, document_id=document_id, user_id=user_id)
+
+    if entries is None:
+        raise HTTPException(status_code=404, detail="документ не найден")
+
+    bind_log_context(document_id=document_id)
+
+    return entries
+
+
+@router.patch(
+    "/documents/{document_id}",
+    responses={
+        400: {"description": "указанной категории или ставки НДС не существует"},
+        404: {"description": "документ не найден"},
+        409: {
+            "description": "документ изменён в другом окне или недоступен для правки"
+        },
+    },
+)
+def edit_document(
+    document_id: int,
+    changes: DocumentPatch,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    with pool.connection() as conn:
+        state = lock_document(conn=conn, document_id=document_id, user_id=user_id)
+
+        if state is None:
+            raise HTTPException(status_code=404, detail="документ не найден")
+
+        bind_log_context(document_id=document_id)
+
+        if changes.version != state.version:
+            raise HTTPException(status_code=409, detail=STALE_VERSION_MESSAGE)
+
+        if state.status != Status.NEEDS_REVIEW:
+            raise HTTPException(
+                status_code=409, detail=unavailable_in_status(state.status)
+            )
+
+        current_lines = fetch_line_states(conn=conn, document_id=document_id)
+
+        try:
+            fields_patch, line_patches = parse_patch(
+                doc_type=state.type,
+                fields=changes.fields,
+                lines=changes.lines,
+                current_line_ids={line.id for line in current_lines},
+            )
+        except PatchError as e:
+            raise RequestValidationError(e.errors) from None
+
+        plan = plan_patch(
+            doc_type=state.type,
+            stored_fields=state.fields,
+            current_lines=current_lines,
+            fields_patch=fields_patch,
+            line_patches=line_patches,
+        )
+
+        if plan.changed:
+            try:
+                apply_patch(
+                    conn=conn,
+                    document_id=document_id,
+                    plan=plan,
+                    registry=registry_columns(state.type, plan.fields),
+                )
+            except psycopg.errors.ForeignKeyViolation as e:
+                raise foreign_key_error(e) from None
+
+            for entry in plan.audit:
+                save_audit(
+                    conn=conn,
+                    owner_id=user_id,
+                    action=entry.action,
+                    document_id=document_id,
+                    field_path=entry.field_path,
+                    old_value=entry.old_value,
+                    new_value=entry.new_value,
+                    details=entry.details,
+                )
+
+        updated = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if updated is None:
+        raise RuntimeError("документ не найден сразу после изменения")
+
+    return updated
+
+
+@router.delete(
+    "/documents/{document_id}",
+    status_code=204,
+    responses={404: {"description": "документ не найден"}},
+)
+def remove_document(
+    document_id: int, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> None:
+    with pool.connection() as conn:
+        # Блокировка нужна, чтобы снимок в журнале не разошёлся с документом, если его
+        # в этот момент правят в другом окне.
+        if lock_document(conn=conn, document_id=document_id, user_id=user_id) is None:
+            raise HTTPException(status_code=404, detail="документ не найден")
+
+        bind_log_context(document_id=document_id)
+
+        document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+        if document is None:
+            raise RuntimeError("документ исчез под блокировкой")
+
+        delete_document(conn=conn, document_id=document_id, user_id=user_id)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="deleted",
+            document_id=document_id,
+            details=document.snapshot(),
+        )
+
+
+@router.post(
+    "/documents/{document_id}/unconfirm",
+    responses={
+        404: {"description": "документ не найден"},
+        409: {"description": "действие недоступно в текущем статусе"},
+    },
+)
+def unconfirm_document(
+    document_id: int, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> DocumentOut:
+    with pool.connection() as conn:
+        try:
+            transition_status(
+                conn=conn,
+                document_id=document_id,
+                user_id=user_id,
+                to_status=Status.NEEDS_REVIEW,
+                from_statuses=[Status.VERIFIED],
+            )
+        except DocumentNotFoundError:
+            raise HTTPException(status_code=404, detail="документ не найден") from None
+        except StatusConflictError as e:
+            raise HTTPException(
+                status_code=409, detail=unavailable_in_status(e.status)
+            ) from None
+
+        bind_log_context(document_id=document_id)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="unconfirmed",
+            document_id=document_id,
+        )
+
+        document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if document is None:
+        raise RuntimeError("документ не найден сразу после изменения статуса")
+
+    return document

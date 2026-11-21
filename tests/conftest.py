@@ -1,4 +1,11 @@
+import os
+import secrets
 from collections.abc import Callable, Iterator
+from pathlib import Path
+
+# Секрет JWT для тестов создаётся заново при каждом запуске и нигде не хранится.
+# Он должен появиться до первого импорта config, иначе config не даст запуститься.
+os.environ["JWT_SECRET"] = secrets.token_urlsafe(48)
 
 import psycopg
 import pytest
@@ -10,12 +17,14 @@ from fastapi.testclient import TestClient
 from api import app
 from config import DATABASE_URL, REDIS_URL
 
+ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
+
 redis_client = redis.Redis.from_url(REDIS_URL)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def apply_migrations_head() -> None:
-    command.upgrade(Config("alembic.ini"), "head")
+    command.upgrade(Config(str(ALEMBIC_INI)), "head")
 
 
 @pytest.fixture(scope="session")
@@ -28,7 +37,8 @@ def client() -> Iterator[TestClient]:
 def clean_db() -> Iterator[None]:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute(
-            "TRUNCATE items, receipts, categories, users RESTART IDENTITY CASCADE"
+            "TRUNCATE documents, document_audit, categories, users "
+            "RESTART IDENTITY CASCADE"
         )
     yield
 
@@ -95,28 +105,6 @@ def default_user(
 
 
 @pytest.fixture
-def make_receipt(client: TestClient) -> Callable[..., dict]:
-    def _make(shop="Тест", total=100, items=None, purchased_at=None):
-
-        if items is None:
-            items = [{"name": "товар", "price": 100}]
-
-        response = client.post(
-            "/receipts",
-            json={
-                "shop": shop,
-                "total": total,
-                "items": items,
-                "purchased_at": purchased_at,
-            },
-        )
-        assert response.status_code == 201
-        return response.json()
-
-    return _make
-
-
-@pytest.fixture
 def make_category(client: TestClient) -> Callable[..., dict]:
     def _make(name="Тест"):
         response = client.post(
@@ -124,6 +112,32 @@ def make_category(client: TestClient) -> Callable[..., dict]:
             json={"name": name},
         )
 
+        assert response.status_code == 201
+        return response.json()
+
+    return _make
+
+
+@pytest.fixture
+def sql() -> Callable[..., list[tuple]]:
+    """Прямой запрос в тестовую базу: подготовить состояние, которого нет в API, или
+    проверить, что осталось в таблицах. Изменения фиксируются сразу."""
+
+    def _run(query: str, params: tuple = ()) -> list[tuple]:
+        with psycopg.connect(DATABASE_URL) as conn:
+            cur = conn.execute(query, params)
+            return cur.fetchall() if cur.description else []
+
+    return _run
+
+
+@pytest.fixture
+def make_document(client: TestClient) -> Callable[..., dict]:
+    def _make(type="receipt", fields=None, lines=None):
+        response = client.post(
+            "/documents",
+            json={"type": type, "fields": fields or {}, "lines": lines or []},
+        )
         assert response.status_code == 201
         return response.json()
 

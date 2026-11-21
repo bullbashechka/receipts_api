@@ -1,0 +1,138 @@
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+import psycopg
+from argon2.exceptions import InvalidHashError, VerificationError
+from fastapi import APIRouter, Depends, HTTPException
+
+from config import ACCESS_TOKEN_LIFETIME, REFRESH_TOKEN_LIFETIME
+from db import (
+    get_user_by_email,
+    get_user_by_id,
+    pop_refresh_token,
+    save_refresh_token,
+    save_user,
+)
+from deps import DUMMY_PASSWORD_HASH, get_current_user_id, hasher, pool
+from models import RefreshIn, UserLogin, UserOut, UserRegister
+from security import create_access_token, create_refresh_token, hash_token
+
+router = APIRouter()
+
+
+@router.get("/me")
+def me(user_id: Annotated[int, Depends(get_current_user_id)]) -> UserOut:
+    with pool.connection() as conn:
+        try:
+            response = get_user_by_id(conn=conn, user_id=user_id)
+        except LookupError:
+            raise HTTPException(
+                status_code=401, detail="пользователь не найден"
+            ) from None
+
+    return response
+
+
+@router.post(
+    "/auth/register",
+    status_code=201,
+    responses={409: {"description": "пользователь с такой почтой уже существует"}},
+)
+def create_user(user: UserRegister) -> UserOut:
+    password_hash = hasher.hash(user.password)
+    with pool.connection() as conn:
+        try:
+            user_out = save_user(conn, email=user.email, password_hash=password_hash)
+        except psycopg.errors.UniqueViolation:
+            raise HTTPException(
+                status_code=409, detail="пользователь с такой почтой уже существует"
+            ) from None
+
+    return user_out
+
+
+def _create_and_save_token_pair(
+    conn: psycopg.Connection,
+    user_id: int,
+) -> dict[str, str]:
+    access_token = create_access_token(
+        user_id=user_id,
+        duration_min=ACCESS_TOKEN_LIFETIME,
+    )
+
+    refresh_token = create_refresh_token()
+
+    hash_refresh_token = hash_token(refresh_token)
+
+    save_refresh_token(
+        conn=conn,
+        token_hash=hash_refresh_token,
+        expires_at=datetime.now(UTC) + timedelta(days=REFRESH_TOKEN_LIFETIME),
+        user_id=user_id,
+    )
+
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+    }
+
+
+@router.post(
+    "/auth/login",
+    status_code=200,
+    responses={401: {"description": "неверный email или пароль"}},
+)
+def login_user(user: UserLogin) -> dict[str, str]:
+    with pool.connection() as conn:
+        try:
+            fetched_user = get_user_by_email(conn=conn, email=user.email)
+        except LookupError:
+            fetched_user = None
+
+    # Ровно одна проверка argon2 в любом случае. Для неизвестного email пароль сверяется
+    # с фиктивным хэшем, иначе по времени ответа видно, есть ли такой пользователь.
+    password_hash = (
+        fetched_user.password_hash if fetched_user is not None else DUMMY_PASSWORD_HASH
+    )
+    try:
+        hasher.verify(password_hash, user.password)
+    except (VerificationError, InvalidHashError):
+        password_is_valid = False
+    else:
+        password_is_valid = True
+
+    if fetched_user is None or not password_is_valid:
+        raise HTTPException(status_code=401, detail="неверный email или пароль")
+
+    with pool.connection() as conn:
+        auth = _create_and_save_token_pair(conn=conn, user_id=fetched_user.id)
+
+    return auth
+
+
+@router.post(
+    "/auth/refresh",
+    status_code=200,
+    responses={401: {"description": "неверный или истекший токен"}},
+)
+def update_tokens(current_refresh: RefreshIn) -> dict[str, str]:
+    current_token_hash = hash_token(current_refresh.refresh_token)
+
+    with pool.connection() as conn:
+        user_id = pop_refresh_token(conn=conn, token_hash=current_token_hash)
+
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="неверный или истекший токен")
+
+        auth = _create_and_save_token_pair(conn=conn, user_id=user_id)
+
+    return auth
+
+
+@router.post("/auth/logout", status_code=204)
+def logout_user(current_refresh: RefreshIn) -> None:
+    current_refresh_hash = hash_token(current_refresh.refresh_token)
+
+    with pool.connection() as conn:
+        pop_refresh_token(conn=conn, token_hash=current_refresh_hash)
