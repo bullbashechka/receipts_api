@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Перед пушем в main запускает все проверки (scripts/check.sh). В другие ветки пушит без них.
+# Включается один раз в клоне: git config core.hooksPath .githooks
+set -euo pipefail
+
+while read -r _local_ref _local_sha remote_ref _remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    exec "$(git rev-parse --show-toplevel)/scripts/check.sh"
+  fi
+done

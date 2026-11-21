@@ -1,5 +1,3 @@
-[![CI](https://github.com/lgdtodaoxiao8/receipts_api/actions/workflows/ci.yml/badge.svg)](https://github.com/lgdtodaoxiao8/receipts_api/actions/workflows/ci.yml)
-
 [Русская версия](README.ru.md)
 
 # Receipts API
@@ -435,21 +433,32 @@ Passwords, tokens and keys are never logged on purpose. As a second line of defe
 
 ## Dependencies and security checks
 
-`requirements.in` and `requirements-dev.in` list the direct dependencies. `requirements.txt` and `requirements-dev.txt` are generated from them by `pip-compile` and pin every package, transitive ones included, with hashes. So every machine, the Docker image and CI install exactly the same versions. Don't edit the `.txt` files by hand:
+`requirements.in` and `requirements-dev.in` list the direct dependencies. `requirements.txt` and `requirements-dev.txt` are generated from them by `pip-compile` and pin every package, transitive ones included, with hashes. So every machine and the Docker image install exactly the same versions. Don't edit the `.txt` files by hand:
 
 ```bash
 ./scripts/lock.sh             # after changing a .in file
 ./scripts/lock.sh --upgrade   # update everything to the latest allowed versions
 ```
 
-The script runs inside a `python:3.12-slim` container, so it only needs Docker and gives the same result everywhere. The lock is built for Linux, so packages needed only on Windows (such as `colorama`) are not in it. CI runs the script again and fails if the result differs from what is committed.
+The script runs inside a `python:3.12-slim` container, so it only needs Docker and gives the same result everywhere. The lock is built for Linux, so packages needed only on Windows (such as `colorama`) are not in it.
 
 `httpx2` in the dev dependencies is deliberate: Starlette's `TestClient` uses it, and with plain `httpx` it only works through a deprecation warning.
 
-The `Security` workflow runs on every push and pull request, and also every Monday, because new vulnerabilities are found in dependencies even when our code hasn't changed:
+Two security checks are part of `./scripts/check.sh` (see below):
 
-- `gitleaks` scans the whole git history for secrets. A test `JWT_SECRET` was committed to the history in the past. It has been removed from the code, but the history stays, so those three old findings are listed by fingerprint in `.gitleaksignore`. Any new finding fails the check. The old key must not be used on a real server;
-- `pip-audit` checks the pinned versions against vulnerability databases. A vulnerability that has no fixed version yet goes into `pip-audit-ignore.txt` with a reason and a review date. Locally you can run it with `./scripts/audit.sh` (it needs only Docker).
+- `gitleaks` scans the whole git history for secrets. A test `JWT_SECRET` was committed to the history in the past. It has been removed from the code, but the history stays, so those three old findings are listed by fingerprint in `.gitleaksignore`. Any new finding fails the check. The old key must not be used on a real server. Install it with `brew install gitleaks`;
+- `pip-audit` checks the pinned versions against vulnerability databases. A vulnerability that has no fixed version yet goes into `pip-audit-ignore.txt` with a reason and a review date. It runs through `./scripts/audit.sh` (it needs only Docker).
+
+## Checks before main
+
+There is no CI on GitHub: every check runs locally before each push to `main` and before merging a pull request into `main`:
+
+```bash
+./scripts/check.sh            # lock files, ruff format, ruff check, mypy, pytest, pip-audit, gitleaks
+./scripts/check.sh --fast     # only ruff, mypy and pytest, for use while working
+```
+
+To have it run on its own, enable the hook once in your clone: `git config core.hooksPath .githooks`. After that `git push` to `main` runs the full `check.sh` and stops the push if anything fails. Pushes to other branches skip it. Merging with the button on GitHub bypasses the hook, so run the script on the branch before merging.
 
 ## Tests
 
@@ -459,37 +468,28 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. A new migration gets applied to it the same way. The tests can be started from any directory.
+The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. The tests can be started from any directory. A full run takes about 15 seconds.
 
 Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD` and `REDIS_PASSWORD` to be set there.
 
-The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_vat_rates.py`) plus `test_document_schemas.py`, `test_document_registry.py`, `test_config.py`, `test_logging.py`, `test_migrations.py` and `test_system.py`.
+Almost all tests are integration tests: real HTTP requests through `TestClient` against real Postgres and Redis. A rule of a schema is checked through the endpoint that uses it, not by a separate unit test. There are only a few unit tests, for logic that can't be reached through the API (secret masking, the table of status transitions, picking the VAT rate on a date). The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_vat_rates.py`, `test_system.py`) plus `test_config.py` and `test_logging.py`.
 
 What's covered:
 
-- entering a receipt and a Z-2, reading them back, the list with pagination and the type filter, and the journal entry of every change;
+- entering a receipt and a Z-2, reading them back, the list with pagination and the type filter, the journal entry of every change, and rejecting invalid values (money, BIN, dates, text the database can't store, fields of the other document type);
 - editing: single fields, clearing with `null`, replacing lines by id, reordering, what keeps its confidence and source, an old version (including two simultaneous edits of which exactly one goes through), a wrong status, and the rollback of the whole edit on a bad category or VAT rate;
-- deleting with the snapshot in the journal, and the status transitions of the specification, including two competing actions;
-- the schemas of the fields: money, quantity, BIN, dates, and the text limits that match the database;
+- deleting with the snapshot in the journal, unconfirming (including two simultaneous requests), and that the table of status transitions matches the specification;
 - the VAT rate reference, the `manage.py` command and picking the rate that applies on a date;
 - the spending summary: the period boundaries, statuses, and that Z-2 and other users' receipts are left out;
-- input validation and error codes;
 - that `llm.py` and `cache.py` aren't connected to any route now and have no tests: stage 4 rewrites them together with recognition;
-- registration, sign-in, `/me`, token refresh, single use of a refresh token, expired and unknown refresh tokens, sign-out, a duplicate email in any letter case, email and password length right at the limit and one step past it;
-- that sign-in runs exactly one argon2 check whether the password is right, wrong or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
-- that the password hash never shows up in any response;
-- that every protected endpoint returns 401 without a token;
-- broken tokens: garbage instead of a token, a token with one character changed, a token signed with a different key, one without `sub` and one with a non-numeric `sub`, plus an expired token and malformed headers;
+- registration, sign-in, `/me`, token refresh, single use of a refresh token, an expired refresh token, sign-out, a duplicate email in any letter case, a too long email or password and a too short password;
+- that sign-in runs exactly one argon2 check whether the password is right or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
+- that every protected endpoint returns 401 without a token, and that a token signed with a different key, without `sub`, with a non-numeric `sub` or expired is rejected;
 - that a user can't see someone else's document by id, in the list, in the journal or in the summary, and can't edit, unconfirm or delete it;
-- configuration: every problem is reported at once without printing secret values, the service refuses to start with an empty or short `JWT_SECRET`, and `.env.example` lists every variable of the spec and contains no secrets;
-- the migration of receipts into documents: the same ids, a receipt without a total goes to review, the category summary is the same before and after, `downgrade` brings back the same rows and refuses documents that don't fit;
-- the tables of documents: constraints, cascades, the journal outliving a document, and a search that ignores case for Russian and Kazakh letters;
-- the email migration: lowercasing, stopping on accounts that differ only in letter case (nothing is changed, the message has ids but no emails), `downgrade`, and the database rejecting such duplicates;
-- logs: the `X-Request-ID` header (kept, replaced when invalid, present on 200, 401, 404, 422 and 500 responses), exactly one record per request with the path template, a 500 for an unhandled error in a sync and an async route with the details only in the log, the request id inside records written from an async route, and that passwords and tokens never reach the logs through the whole sign-in, refresh and sign-out flow; the formatter and the secret masking are tested on their own.
+- configuration: the service refuses to start with a short `JWT_SECRET` and doesn't print it, and `.env.example` lists every variable of the spec and contains no secrets;
+- logs: the `X-Request-ID` header (kept, replaced when invalid), exactly one record per request with the path template, a 500 for an unhandled error in a sync and an async route with the details only in the log, the request id inside records written from an async route, and that passwords and tokens never reach the logs through the whole sign-in, refresh and sign-out flow.
 
 Before each test the tables and the cache are cleared. Before each test a user is also created automatically and their token is added to requests. Tests that need no such user are marked `@pytest.mark.no_auth`. Test order and repeated runs don't affect the results.
-
-CI runs on every push: a check that the lock files are up to date, then ruff, mypy, the migrations (up, down to the beginning and up again) and all tests. The `Security` workflow described above runs next to it.
 
 ## Plans
 
