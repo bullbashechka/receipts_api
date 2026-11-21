@@ -225,3 +225,23 @@ class AuditEntryOut(BaseModel):
     new_value: Any
     details: Any
     request_id: str | None
+
+
+class DocumentPatch(BaseModel):
+    """Тело PATCH. Поля и строки проверяет documents.parse_patch: схема зависит от типа
+    документа, а он известен только после чтения документа."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    fields: dict[str, Any] | None = None
+    lines: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+
+
+class DocumentState(BaseModel):
+    """Документ под блокировкой: то, что нужно знать до правки."""
+
+    type: str
+    status: Status
+    version: int
+    fields: dict[str, Any]

@@ -8,18 +8,38 @@ from typing import Annotated, Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
 
 from db import (
+    apply_patch,
     fetch_audit,
     fetch_document,
     fetch_documents,
+    fetch_line_states,
+    lock_document,
     save_audit,
     save_document,
 )
 from deps import get_current_user_id, pool
-from documents import Status, new_fields, new_line_record, registry_columns
+from documents import (
+    STALE_VERSION_MESSAGE,
+    PatchError,
+    Status,
+    new_fields,
+    new_line_record,
+    parse_patch,
+    plan_patch,
+    registry_columns,
+    unavailable_in_status,
+)
 from logging_setup import bind_log_context
-from models import AuditEntryOut, DocumentIn, DocumentListOut, DocumentOut
+from models import (
+    AuditEntryOut,
+    DocumentIn,
+    DocumentListOut,
+    DocumentOut,
+    DocumentPatch,
+)
 
 router = APIRouter()
 
@@ -139,3 +159,85 @@ def get_document_audit(
     bind_log_context(document_id=document_id)
 
     return entries
+
+
+@router.patch(
+    "/documents/{document_id}",
+    responses={
+        400: {"description": "указанной категории или ставки НДС не существует"},
+        404: {"description": "документ не найден"},
+        409: {
+            "description": "документ изменён в другом окне или недоступен для правки"
+        },
+    },
+)
+def edit_document(
+    document_id: int,
+    changes: DocumentPatch,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    with pool.connection() as conn:
+        state = lock_document(conn=conn, document_id=document_id, user_id=user_id)
+
+        if state is None:
+            raise HTTPException(status_code=404, detail="документ не найден")
+
+        bind_log_context(document_id=document_id)
+
+        if changes.version != state.version:
+            raise HTTPException(status_code=409, detail=STALE_VERSION_MESSAGE)
+
+        if state.status != Status.NEEDS_REVIEW:
+            raise HTTPException(
+                status_code=409, detail=unavailable_in_status(state.status)
+            )
+
+        current_lines = fetch_line_states(conn=conn, document_id=document_id)
+
+        try:
+            fields_patch, line_patches = parse_patch(
+                doc_type=state.type,
+                fields=changes.fields,
+                lines=changes.lines,
+                current_line_ids={line.id for line in current_lines},
+            )
+        except PatchError as e:
+            raise RequestValidationError(e.errors) from None
+
+        plan = plan_patch(
+            doc_type=state.type,
+            stored_fields=state.fields,
+            current_lines=current_lines,
+            fields_patch=fields_patch,
+            line_patches=line_patches,
+        )
+
+        if plan.changed:
+            try:
+                apply_patch(
+                    conn=conn,
+                    document_id=document_id,
+                    plan=plan,
+                    registry=registry_columns(state.type, plan.fields),
+                )
+            except psycopg.errors.ForeignKeyViolation as e:
+                raise foreign_key_error(e) from None
+
+            for entry in plan.audit:
+                save_audit(
+                    conn=conn,
+                    owner_id=user_id,
+                    action=entry.action,
+                    document_id=document_id,
+                    field_path=entry.field_path,
+                    old_value=entry.old_value,
+                    new_value=entry.new_value,
+                    details=entry.details,
+                )
+
+        updated = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if updated is None:
+        raise RuntimeError("документ не найден сразу после изменения")
+
+    return updated

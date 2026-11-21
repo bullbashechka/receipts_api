@@ -7,13 +7,21 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from documents import LINE_COLUMNS, LineRecord, expand_header, expand_line
+from documents import (
+    LINE_COLUMNS,
+    CurrentLine,
+    LineRecord,
+    PatchPlan,
+    expand_header,
+    expand_line,
+)
 from logging_setup import get_request_id
 from models import (
     AuditEntryOut,
     CategoryOut,
     DocumentListOut,
     DocumentOut,
+    DocumentState,
     FieldValueOut,
     ItemOut,
     LineOut,
@@ -684,3 +692,125 @@ def fetch_audit(
         rows = cur.fetchall()
 
     return [AuditEntryOut(**row) for row in rows]
+
+
+_UPDATE_LINE = (
+    f"UPDATE document_lines SET position = %s, "
+    f"{', '.join(f'{column} = %s' for column in LINE_COLUMNS)}, "
+    "confidence = %s, sources = %s WHERE id = %s AND document_id = %s"
+)
+
+
+def lock_document(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> DocumentState | None:
+    """Читает документ и держит блокировку до конца транзакции: две одновременные правки
+    одного документа выполняются по очереди. None, если документа нет или он чужой."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT type, status, version, fields
+            FROM documents
+            WHERE id = %s
+            AND user_id = %s
+            FOR UPDATE
+            """,
+            (document_id, user_id),
+        )
+
+        row = cur.fetchone()
+
+    return None if row is None else DocumentState(**row)
+
+
+def fetch_line_states(conn: psycopg.Connection, document_id: int) -> list[CurrentLine]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            f"""
+            SELECT id, position, confidence, sources, {", ".join(LINE_COLUMNS)}
+            FROM document_lines
+            WHERE document_id = %s
+            ORDER BY position
+            """,
+            (document_id,),
+        )
+
+        rows = cur.fetchall()
+
+    return [
+        CurrentLine(
+            id=row["id"],
+            position=row["position"],
+            columns={column: row[column] for column in LINE_COLUMNS},
+            confidence=row["confidence"],
+            sources=row["sources"],
+        )
+        for row in rows
+    ]
+
+
+def apply_patch(
+    conn: psycopg.Connection,
+    document_id: int,
+    plan: PatchPlan,
+    registry: dict[str, Any],
+) -> None:
+    """Записывает изменения документа и поднимает версию. Вызывается под блокировкой
+    lock_document. Строки меняются в одной транзакции с шапкой."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET fields = %s, doc_number = %s, doc_date = %s, issued_at = %s,
+                counterparty_name = %s, counterparty_bin = %s, fiscal_sign = %s,
+                total = %s, vat_total = %s, version = version + 1, updated_at = now()
+            WHERE id = %s
+            """,
+            (
+                Jsonb(plan.fields),
+                registry["doc_number"],
+                registry["doc_date"],
+                registry["issued_at"],
+                registry["counterparty_name"],
+                registry["counterparty_bin"],
+                registry["fiscal_sign"],
+                registry["total"],
+                registry["vat_total"],
+                document_id,
+            ),
+        )
+
+        if plan.delete_line_ids:
+            cur.execute(
+                "DELETE FROM document_lines WHERE document_id = %s AND id = ANY(%s)",
+                (document_id, plan.delete_line_ids),
+            )
+
+        cur.executemany(
+            _UPDATE_LINE,
+            [
+                (
+                    position,
+                    *(record.columns[column] for column in LINE_COLUMNS),
+                    Jsonb(record.confidence),
+                    Jsonb(record.sources),
+                    line_id,
+                    document_id,
+                )
+                for line_id, position, record in plan.update_lines
+            ],
+        )
+
+        cur.executemany(
+            _INSERT_LINE,
+            [
+                (
+                    document_id,
+                    position,
+                    *(record.columns[column] for column in LINE_COLUMNS),
+                    Jsonb(record.confidence),
+                    Jsonb(record.sources),
+                )
+                for position, record in plan.insert_lines
+            ],
+        )

@@ -23,6 +23,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationError,
 )
 
 from config import APP_TZ
@@ -330,11 +331,14 @@ def new_fields(fields: BaseModel) -> dict[str, dict[str, Any]]:
     }
 
 
-def new_line_record(doc_type: str, line: BaseModel, position: int) -> LineRecord:
-    """Строка, введённая пользователем. Недостающее заполняется сама, с источником computed:
-    количество в строке чека равно 1, номер по порядку в З-2 равен позиции."""
+def _submitted_line(
+    doc_type: str, line: BaseModel, position: int
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Значения присланной строки по кодам полей и их источники. Недостающее заполняется
+    само, с источником computed: количество в строке чека равно 1, номер по порядку
+    в З-2 равен позиции."""
     values = line.model_dump(exclude_none=True)
-    sources = {code: SOURCE_USER for code in values}
+    sources = dict.fromkeys(values, SOURCE_USER)
 
     if doc_type == "receipt" and "quantity" not in values:
         values["quantity"] = Decimal(1).quantize(_THOUSANDTHS)
@@ -343,12 +347,22 @@ def new_line_record(doc_type: str, line: BaseModel, position: int) -> LineRecord
         values["line_no"] = position
         sources["line_no"] = SOURCE_COMPUTED
 
+    return values, sources
+
+
+def _to_columns(doc_type: str, values: Mapping[str, Any]) -> dict[str, Any]:
     columns: dict[str, Any] = dict.fromkeys(LINE_COLUMNS)
     for code, value in values.items():
         columns[CODE_TO_COLUMN[doc_type][code]] = value
+    return columns
+
+
+def new_line_record(doc_type: str, line: BaseModel, position: int) -> LineRecord:
+    """Строка, введённая пользователем: всё присланное уверенное и с источником user."""
+    values, sources = _submitted_line(doc_type, line, position)
 
     return LineRecord(
-        columns=columns,
+        columns=_to_columns(doc_type, values),
         confidence=dict.fromkeys(values, USER_CONFIDENCE),
         sources=sources,
     )
@@ -431,3 +445,295 @@ def registry_columns(doc_type: str, stored_fields: Mapping[str, Any]) -> dict[st
             return _z2_columns(Z2Fields.model_validate(values))
 
     raise ValueError(f"неизвестный тип документа: {doc_type}")
+
+
+STALE_VERSION_MESSAGE = "Документ изменён в другом окне, обновите страницу"
+
+
+def unavailable_in_status(status: Status) -> str:
+    return f"Действие недоступно в статусе {STATUS_NAMES[status]}"
+
+
+@dataclass(frozen=True)
+class CurrentLine:
+    """Строка документа, как она сейчас в базе."""
+
+    id: int
+    position: int
+    columns: dict[str, Any]
+    confidence: dict[str, float]
+    sources: dict[str, str]
+
+
+@dataclass(frozen=True)
+class LinePatch:
+    """Строка из тела PATCH: id есть у существующей строки, у новой его нет."""
+
+    id: int | None
+    model: BaseModel
+
+
+@dataclass(frozen=True)
+class AuditDraft:
+    """Запись журнала, которую нужно сделать вместе с изменением."""
+
+    action: str
+    field_path: str | None = None
+    old_value: Any = None
+    new_value: Any = None
+    details: Any = None
+
+
+@dataclass(frozen=True)
+class PatchPlan:
+    """Что нужно записать в базу по запросу PATCH. Если журнал пуст, менять нечего."""
+
+    fields: dict[str, Any]
+    delete_line_ids: list[int]
+    update_lines: list[tuple[int, int, LineRecord]]  # (id строки, позиция, значения)
+    insert_lines: list[tuple[int, LineRecord]]  # (позиция, значения)
+    audit: list[AuditDraft]
+
+    @property
+    def changed(self) -> bool:
+        return bool(self.audit)
+
+
+class PatchError(Exception):
+    """Ошибки в теле PATCH. errors в формате ошибок валидации FastAPI."""
+
+    def __init__(self, errors: list[dict[str, Any]]) -> None:
+        super().__init__(f"ошибок в теле запроса: {len(errors)}")
+        self.errors = errors
+
+
+def _validation_errors(
+    error: ValidationError, prefix: tuple[str | int, ...]
+) -> list[dict[str, Any]]:
+    return [
+        {"type": item["type"], "loc": prefix + tuple(item["loc"]), "msg": item["msg"]}
+        for item in error.errors(
+            include_url=False, include_context=False, include_input=False
+        )
+    ]
+
+
+def parse_patch(
+    doc_type: str,
+    fields: Mapping[str, Any] | None,
+    lines: list[dict[str, Any]] | None,
+    current_line_ids: set[int],
+) -> tuple[BaseModel | None, list[LinePatch] | None]:
+    """Проверяет поля и строки из тела PATCH по схеме типа документа. Тип известен только
+    после чтения документа, поэтому проверка идёт здесь, а не в модели запроса."""
+    errors: list[dict[str, Any]] = []
+    fields_patch: BaseModel | None = None
+    line_patches: list[LinePatch] | None = None
+
+    if fields is not None:
+        try:
+            fields_patch = HEADER_MODELS[doc_type].model_validate(fields)
+        except ValidationError as error:
+            errors += _validation_errors(error, ("body", "fields"))
+
+    if lines is not None:
+        line_patches = []
+        seen_ids: set[int] = set()
+
+        for index, item in enumerate(lines):
+            prefix: tuple[str | int, ...] = ("body", "lines", index)
+            data = dict(item)
+            line_id = data.pop("id", None)
+
+            id_problem = None
+            if line_id is not None:
+                if (
+                    not isinstance(line_id, int)
+                    or isinstance(line_id, bool)
+                    or line_id < 1
+                ):
+                    id_problem = "id строки должен быть положительным целым числом"
+                elif line_id not in current_line_ids:
+                    id_problem = "строка не найдена в этом документе"
+                elif line_id in seen_ids:
+                    id_problem = "строка указана дважды"
+                else:
+                    seen_ids.add(line_id)
+            if id_problem is not None:
+                errors.append(
+                    {"type": "value_error", "loc": (*prefix, "id"), "msg": id_problem}
+                )
+
+            try:
+                model = LINE_MODELS[doc_type].model_validate(data)
+            except ValidationError as error:
+                errors += _validation_errors(error, prefix)
+            else:
+                line_patches.append(LinePatch(id=line_id, model=model))
+
+    if errors:
+        raise PatchError(errors)
+
+    return fields_patch, line_patches
+
+
+def _line_value_json(doc_type: str, code: str, value: Any) -> Any:
+    """Значение одного поля строки в виде для журнала (JSON)."""
+    return (
+        LINE_MODELS[doc_type]
+        .model_validate({code: value})
+        .model_dump(mode="json")[code]
+    )
+
+
+def _line_snapshot(doc_type: str, record: LineRecord | CurrentLine) -> dict[str, Any]:
+    """Заполненные поля строки целиком, для записей «строка добавлена» и «удалена»."""
+    expanded = expand_line(doc_type, record.columns, record.confidence, record.sources)
+    return {
+        code: item["value"]
+        for code, item in expanded.items()
+        if item["value"] is not None
+    }
+
+
+def plan_patch(
+    doc_type: str,
+    stored_fields: Mapping[str, Any],
+    current_lines: list[CurrentLine],
+    fields_patch: BaseModel | None,
+    line_patches: list[LinePatch] | None,
+) -> PatchPlan:
+    """Считает, что изменится по PATCH, и какие записи журнала для этого нужны.
+
+    Поля шапки: меняется только то, что прислано и отличается от сохранённого. Прислан null,
+    значит поле очищается.
+    Строки: присланный список заменяет строки целиком. Строка с id обновляется, без id
+    добавляется, отсутствующая в списке удаляется. Присланная строка описывает её состояние
+    полностью: значение, которого в ней нет, становится пустым.
+    Изменённое значение получает уверенность 1,0 и источник user, неизменённое сохраняет
+    прежние. Правка, после которой ничего не отличается, изменением не считается."""
+    audit: list[AuditDraft] = []
+    new_fields = dict(stored_fields)
+
+    if fields_patch is not None:
+        new_json = fields_patch.model_dump(mode="json")
+        for code in type(fields_patch).model_fields:
+            if code not in fields_patch.model_fields_set:
+                continue
+            new = new_json[code]
+            old = (stored_fields.get(code) or {}).get("value")
+            if new == old:
+                continue
+            audit.append(AuditDraft("field_changed", f"fields.{code}", old, new))
+            if new is None:
+                new_fields.pop(code, None)
+            else:
+                new_fields[code] = {
+                    "value": new,
+                    "confidence": USER_CONFIDENCE,
+                    "source": SOURCE_USER,
+                }
+
+    delete_ids: list[int] = []
+    update_lines: list[tuple[int, int, LineRecord]] = []
+    insert_lines: list[tuple[int, LineRecord]] = []
+
+    if line_patches is not None:
+        current_by_id = {line.id: line for line in current_lines}
+        kept_ids = {patch.id for patch in line_patches if patch.id is not None}
+
+        for line in current_lines:
+            if line.id not in kept_ids:
+                delete_ids.append(line.id)
+                audit.append(
+                    AuditDraft(
+                        "line_deleted",
+                        f"lines[{line.position}]",
+                        old_value=_line_snapshot(doc_type, line),
+                        details={"line_id": line.id},
+                    )
+                )
+
+        for position, patch in enumerate(line_patches, start=1):
+            values, sources = _submitted_line(doc_type, patch.model, position)
+
+            if patch.id is None:
+                record = LineRecord(
+                    columns=_to_columns(doc_type, values),
+                    confidence=dict.fromkeys(values, USER_CONFIDENCE),
+                    sources=sources,
+                )
+                insert_lines.append((position, record))
+                audit.append(
+                    AuditDraft(
+                        "line_added",
+                        f"lines[{position}]",
+                        new_value=_line_snapshot(doc_type, record),
+                    )
+                )
+                continue
+
+            old_line = current_by_id[patch.id]
+            confidence: dict[str, float] = {}
+            new_sources: dict[str, str] = {}
+            values_changed = False
+
+            for code, column in CODE_TO_COLUMN[doc_type].items():
+                old_value = old_line.columns.get(column)
+                new_value = values.get(code)
+
+                if old_value == new_value:
+                    if new_value is not None:
+                        if code in old_line.confidence:
+                            confidence[code] = old_line.confidence[code]
+                        if code in old_line.sources:
+                            new_sources[code] = old_line.sources[code]
+                    continue
+
+                values_changed = True
+                audit.append(
+                    AuditDraft(
+                        "field_changed",
+                        f"lines[{position}].{code}",
+                        old_value=_line_value_json(doc_type, code, old_value),
+                        new_value=_line_value_json(doc_type, code, new_value),
+                        details={"line_id": old_line.id},
+                    )
+                )
+                if new_value is not None:
+                    confidence[code] = USER_CONFIDENCE
+                    new_sources[code] = sources[code]
+
+            if values_changed or old_line.position != position:
+                update_lines.append(
+                    (
+                        old_line.id,
+                        position,
+                        LineRecord(
+                            columns=_to_columns(doc_type, values),
+                            confidence=confidence,
+                            sources=new_sources,
+                        ),
+                    )
+                )
+
+        # Порядок оставшихся строк: вставки и удаления его не меняют, а перестановка меняет.
+        old_order = [line.id for line in current_lines if line.id in kept_ids]
+        new_order = [patch.id for patch in line_patches if patch.id is not None]
+        if old_order != new_order:
+            audit.append(
+                AuditDraft(
+                    "field_changed",
+                    "lines.order",
+                    old_value=old_order,
+                    new_value=new_order,
+                )
+            )
+
+    return PatchPlan(
+        fields=new_fields,
+        delete_line_ids=delete_ids,
+        update_lines=update_lines,
+        insert_lines=insert_lines,
+        audit=audit,
+    )
