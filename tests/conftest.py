@@ -37,7 +37,8 @@ def client() -> Iterator[TestClient]:
 def clean_db() -> Iterator[None]:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute(
-            "TRUNCATE items, receipts, categories, users RESTART IDENTITY CASCADE"
+            "TRUNCATE items, receipts, documents, document_audit, categories, users "
+            "RESTART IDENTITY CASCADE"
         )
     yield
 
