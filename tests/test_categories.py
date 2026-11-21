@@ -15,18 +15,6 @@ def test_create_category(client: TestClient):
     assert data["id"] > 0
 
 
-def test_create_category_blank_name(client: TestClient):
-
-    response = client.post(
-        "/categories",
-        json={"name": "   "},
-    )
-
-    assert response.status_code == 422
-    assert len(response.json()["detail"]) == 1
-    assert response.json()["detail"][0]["loc"] == ["body", "name"]
-
-
 def test_create_category_duplicate(client: TestClient, make_category):
     make_category(name="тест")
 

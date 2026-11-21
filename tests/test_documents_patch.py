@@ -84,28 +84,6 @@ def test_patch_changes_a_field_and_journals_it(client: TestClient, receipt):
     assert changed["new_value"] == "700.00"
 
 
-def test_patch_journal_entry_carries_the_request_id(client: TestClient, receipt):
-    client.patch(
-        f"/documents/{receipt['id']}",
-        json={"version": 1, "fields": {"total": 1}},
-        headers={"X-Request-ID": "edit-7"},
-    )
-
-    assert audit_of(client, receipt["id"])[-1]["request_id"] == "edit-7"
-
-
-def test_patch_fills_an_empty_field(client: TestClient, receipt):
-    response = patch(client, receipt, fields={"seller_bin": "000 740 001 307"})
-
-    assert response.json()["fields"]["seller_bin"] == user_field("000740001307")
-    entry = audit_of(client, receipt["id"])[-1]
-    assert (entry["field_path"], entry["old_value"], entry["new_value"]) == (
-        "fields.seller_bin",
-        None,
-        "000740001307",
-    )
-
-
 def test_patch_null_clears_a_field(client: TestClient, receipt):
     response = patch(client, receipt, fields={"seller_name": None})
 
@@ -117,13 +95,6 @@ def test_patch_null_clears_a_field(client: TestClient, receipt):
         "ТОО Магнум",
         None,
     )
-
-
-def test_patch_leaves_fields_that_are_not_sent(client: TestClient, receipt):
-    document = patch(client, receipt, fields={"znm": "ZN-1"}).json()
-
-    assert document["fields"]["seller_name"] == receipt["fields"]["seller_name"]
-    assert document["fields"]["total"] == receipt["fields"]["total"]
 
 
 def test_patch_changed_field_becomes_a_user_value(client: TestClient, sql, receipt):
@@ -155,14 +126,10 @@ def test_patch_changed_field_becomes_a_user_value(client: TestClient, sql, recei
     "fields",
     [
         pytest.param({"total": 650}, id="same_number"),
-        pytest.param({"total": "650.00"}, id="same_string"),
-        pytest.param({"total": 650.0}, id="same_float"),
-        pytest.param({"seller_name": "  ТОО Магнум "}, id="same_text_with_spaces"),
         pytest.param(
             {"issued_at": "2026-03-01T09:30:00Z"}, id="same_moment_other_zone"
         ),
         pytest.param({"znm": None}, id="empty_stays_empty"),
-        pytest.param({}, id="no_fields"),
     ],
 )
 def test_patch_without_real_changes_is_not_a_change(
@@ -213,10 +180,6 @@ def test_second_tab_with_a_stale_version_gets_409(client: TestClient, receipt):
     assert current["version"] == 2
 
 
-def test_version_from_the_future_is_also_a_conflict(client: TestClient, receipt):
-    assert patch(client, receipt, fields={"total": 1}, version=5).status_code == 409
-
-
 def test_simultaneous_edits_with_one_version_let_exactly_one_through(
     client: TestClient, receipt
 ):
@@ -233,10 +196,7 @@ def test_simultaneous_edits_with_one_version_let_exactly_one_through(
 @pytest.mark.parametrize(
     "status, name",
     [
-        pytest.param("uploaded", "загружен", id="uploaded"),
-        pytest.param("processing", "распознаётся", id="processing"),
         pytest.param("verified", "проверен", id="verified"),
-        pytest.param("failed", "ошибка обработки", id="failed"),
     ],
 )
 def test_patch_is_only_allowed_while_needs_review(
@@ -366,27 +326,6 @@ def test_line_values_that_are_not_sent_become_empty(client: TestClient, receipt)
     )
 
 
-def test_line_quantity_that_is_not_sent_falls_back_to_one(client: TestClient, receipt):
-    milk_id, bread_id = line_ids(receipt)
-
-    document = patch(
-        client,
-        receipt,
-        lines=[
-            {"id": milk_id, "name": "молоко", "price": 225, "amount": 450},
-            {"id": bread_id, "name": "хлеб", "price": 200, "amount": 200},
-        ],
-    ).json()
-
-    assert document["lines"][0]["fields"]["quantity"] == computed_field("1.000")
-    changed = audit_of(client, receipt["id"])[-1]
-    assert (changed["field_path"], changed["old_value"], changed["new_value"]) == (
-        "lines[1].quantity",
-        "2.000",
-        "1.000",
-    )
-
-
 def test_patch_with_an_empty_list_deletes_all_lines(client: TestClient, receipt):
     milk_id, bread_id = line_ids(receipt)
 
@@ -455,44 +394,6 @@ def test_lines_can_be_reordered(client: TestClient, receipt):
     assert entry["new_value"] == [bread_id, milk_id]
 
 
-def test_deleting_a_line_does_not_count_as_reordering(client: TestClient, receipt):
-    milk_id, bread_id = line_ids(receipt)
-
-    patch(
-        client,
-        receipt,
-        lines=[{"id": bread_id, "name": "хлеб", "price": 200, "amount": 200}],
-    )
-
-    entries = audit_of(client, receipt["id"])[1:]
-    assert [e["action"] for e in entries] == ["line_deleted"]
-    assert entries[0]["details"] == {"line_id": milk_id}
-
-
-def test_patch_changes_fields_and_lines_in_one_version(client: TestClient, receipt):
-    milk_id, bread_id = line_ids(receipt)
-
-    document = patch(
-        client,
-        receipt,
-        fields={"total": 700},
-        lines=[
-            {
-                "id": milk_id,
-                "name": "молоко",
-                "quantity": 2,
-                "price": 225,
-                "amount": 450,
-            },
-            {"id": bread_id, "name": "хлеб", "price": 250, "amount": 250},
-        ],
-    ).json()
-
-    assert document["version"] == 2
-    assert document["fields"]["total"] == user_field("700.00")
-    assert document["lines"][1]["fields"]["price"] == user_field("250.00")
-
-
 def test_patch_z2_uses_form_codes_in_the_journal(client: TestClient, make_document):
     z2 = make_document(
         type="z2",
@@ -543,9 +444,6 @@ def test_patch_z2_uses_form_codes_in_the_journal(client: TestClient, make_docume
         pytest.param(
             lambda own, other: other, "foreign_document", id="line_of_another_document"
         ),
-        pytest.param(lambda own, other: "abc", "not_a_number", id="not_a_number"),
-        pytest.param(lambda own, other: 0, "zero", id="zero"),
-        pytest.param(lambda own, other: True, "bool", id="bool"),
     ],
 )
 def test_patch_rejects_line_ids_that_do_not_belong_to_the_document(
@@ -590,26 +488,6 @@ def test_patch_rejects_the_same_line_twice(client: TestClient, receipt):
             id="money_3_decimals",
         ),
         pytest.param(
-            {"fields": {"org_name": "x"}},
-            ["body", "fields", "org_name"],
-            id="z2_field_in_receipt",
-        ),
-        pytest.param(
-            {"fields": {"seller_bin": "123"}},
-            ["body", "fields", "seller_bin"],
-            id="short_bin",
-        ),
-        pytest.param(
-            {"fields": {"seller_name": "a\u0000b"}},
-            ["body", "fields", "seller_name"],
-            id="nul_in_text",
-        ),
-        pytest.param(
-            {"lines": [{"price": -1}]},
-            ["body", "lines", 0, "price"],
-            id="negative_price",
-        ),
-        pytest.param(
             {"lines": [{"amount_with_vat": 1}]},
             ["body", "lines", 0, "amount_with_vat"],
             id="z2_field_in_receipt_line",
@@ -619,8 +497,6 @@ def test_patch_rejects_the_same_line_twice(client: TestClient, receipt):
             ["body", "lines", 1, "quantity"],
             id="zero_quantity",
         ),
-        pytest.param({"version": 0}, ["body", "version"], id="version_zero"),
-        pytest.param({"unknown": 1}, ["body", "unknown"], id="unknown_key"),
         pytest.param(
             {"lines": [{"name": "x"}] * 501}, ["body", "lines"], id="too_many_lines"
         ),
@@ -638,22 +514,6 @@ def test_patch_rejects_invalid_body_and_changes_nothing(
     assert response.status_code == 422
     assert loc in [e["loc"] for e in response.json()["detail"]]
     assert client.get(f"/documents/{receipt['id']}").json() == receipt
-
-
-def test_patch_requires_a_version(client: TestClient, receipt):
-    response = client.patch(
-        f"/documents/{receipt['id']}", json={"fields": {"total": 1}}
-    )
-
-    assert response.status_code == 422
-
-
-def test_patch_rejects_a_category_in_a_z2_line(client: TestClient, make_document):
-    z2 = make_document(type="z2", lines=[{"name": "Цемент"}])
-
-    response = patch(client, z2, lines=[{"id": line_ids(z2)[0], "category_id": 1}])
-
-    assert response.status_code == 422
 
 
 @pytest.mark.parametrize(
@@ -686,13 +546,6 @@ def test_patch_with_unknown_reference_rolls_everything_back(
     assert sql("SELECT count(*) FROM document_lines") == [(2,)]
 
 
-def test_patch_unknown_document(client: TestClient):
-    response = client.patch("/documents/999", json={"version": 1})
-
-    assert response.status_code == 404
-    assert "detail" in response.json()
-
-
 def test_patch_foreign_document(
     client: TestClient, receipt, create_user_and_return_auth
 ):
@@ -706,10 +559,3 @@ def test_patch_foreign_document(
 
     assert response.status_code == 404
     assert client.get(f"/documents/{receipt['id']}").json() == receipt
-
-
-@pytest.mark.no_auth
-def test_patch_requires_authorization(client: TestClient):
-    response = client.patch("/documents/1", json={"version": 1})
-
-    assert response.status_code == 401

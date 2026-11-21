@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Пересобирает requirements.txt и requirements-dev.txt из requirements*.in.
 #
-# Сборка идёт внутри образа python:3.12-slim (как в Dockerfile и CI), поэтому
+# Сборка идёт внутри образа python:3.12-slim (как в Dockerfile), поэтому
 # результат не зависит от ОС и версии Python на машине разработчика.
 # Нужен только Docker.
 #
