@@ -34,6 +34,8 @@ def with_changes(**changes: str | None) -> dict[str, str]:
         pytest.param(VALID_ENV, id="valid"),
         pytest.param(with_changes(JWT_SECRET="x" * 32), id="secret_exactly_min_length"),
         pytest.param(with_changes(LOG_LEVEL="debug"), id="log_level_any_case"),
+        pytest.param(with_changes(APP_TIMEZONE="Asia/Almaty"), id="timezone_almaty"),
+        pytest.param(with_changes(APP_TIMEZONE=" UTC "), id="timezone_with_spaces"),
         pytest.param(
             with_changes(REDIS_URL="unix:///var/run/redis.sock?db=0"),
             id="redis_unix_socket",
@@ -101,6 +103,10 @@ def test_validate_env_accepts_valid(env):
             id="no_host",
         ),
         pytest.param({"LOG_LEVEL": "loud"}, "LOG_LEVEL", id="bad_log_level"),
+        pytest.param(
+            {"APP_TIMEZONE": "Mars/Olympus"}, "APP_TIMEZONE", id="unknown_timezone"
+        ),
+        pytest.param({"APP_TIMEZONE": "../etc"}, "APP_TIMEZONE", id="path_as_timezone"),
     ],
 )
 def test_validate_env_rejects(changes, expected):

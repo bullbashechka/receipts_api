@@ -14,3 +14,7 @@ pyjwt==2.15.1
 httpx>=0.28,<1
 sqlalchemy>=2.0,<3
 uvicorn[standard]>=0.54,<1
+
+# Часовые пояса для APP_TIMEZONE: в python:3.12-slim системной базы нет, zoneinfo без неё
+# не находит ни одного пояса. Версия закреплена lock-файлом: в старых базах Алматы это UTC+6.
+tzdata

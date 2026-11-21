@@ -9,6 +9,7 @@ import os
 import sys
 from collections.abc import Mapping
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
@@ -17,6 +18,8 @@ load_dotenv()
 MIN_JWT_SECRET_LENGTH = 32
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+DEFAULT_TIMEZONE = "Asia/Almaty"
 
 # Допустимые схемы адресов подключения.
 _URL_SCHEMES: dict[str, tuple[str, ...]] = {
@@ -81,6 +84,15 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
     if log_level not in LOG_LEVELS:
         errors.append(f"LOG_LEVEL должен быть одним из: {', '.join(LOG_LEVELS)}")
 
+    timezone = env.get("APP_TIMEZONE", DEFAULT_TIMEZONE).strip()
+    try:
+        ZoneInfo(timezone)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        errors.append(
+            f"APP_TIMEZONE: неизвестный часовой пояс «{timezone}», "
+            "ожидается название из базы IANA, например Asia/Almaty"
+        )
+
     return errors
 
 
@@ -107,6 +119,10 @@ SECRET_KEY = os.environ["JWT_SECRET"]
 REDIS_URL = os.environ["REDIS_URL"].strip()
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+
+# Часовой пояс дат документов: дата и время без пояса понимаются в нём.
+APP_TIMEZONE = os.environ.get("APP_TIMEZONE", DEFAULT_TIMEZONE).strip()
+APP_TZ = ZoneInfo(APP_TIMEZONE)
 
 ACCESS_TOKEN_LIFETIME = 15  # in minutes
 
