@@ -4,9 +4,9 @@
 
 # Receipts API
 
-A service for tracking purchases, meant to replace a spreadsheet where spending is typed in by hand. It takes a receipt with a list of items, stores it in PostgreSQL and builds a spending summary by category from your receipts. It also checks whether the items add up to the total printed on the receipt. You don't have to type a receipt in yourself: a language model can turn its text into structured data.
+A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Recognition from a photo is coming in later stages (see Plans): the service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`.
 
-Every user sees only their own receipts. You sign in with email and password, and after that requests carry a JWT.
+Every user sees only their own documents. You sign in with email and password, and after that requests carry a JWT.
 
 ## Stack
 
@@ -28,7 +28,7 @@ Fill in the empty secrets in `.env`. Generate each one with `openssl rand -hex 3
 
 The passwords are inserted into connection addresses, so use letters and digits (the hex string from the command above is fine). If you pick a password by hand, encode special characters in it (`@` becomes `%40`). At startup the service checks the addresses and names the problem if one doesn't parse.
 
-Parsing receipt text needs an OpenAI key in `OPENAI_API_KEY`. Everything else works without it.
+`APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. `OPENAI_API_KEY` isn't used at this stage: parsing receipt text was removed, and recognition comes later.
 
 Then start everything in Docker:
 
@@ -129,104 +129,191 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | POST | /auth/refresh | Get a new token pair with a refresh token | no |
 | POST | /auth/logout | Sign out, revokes the refresh token | no |
 | GET | /me | Current user | yes |
-| POST | /receipts/parse | Parse receipt text into structured data | yes |
-| POST | /receipts | Create a receipt | yes |
-| GET | /receipts | Your receipts, paginated | yes |
-| GET | /receipts/stats | Your spending by category over a period | yes |
-| GET | /receipts/{id} | One of your receipts by id | yes |
-| PATCH | /receipts/{id} | Edit one of your receipts, only the fields you send change | yes |
-| DELETE | /receipts/{id} | Delete one of your receipts, returns 204 with no body | yes |
+| POST | /documents | Enter a receipt or a Z-2 delivery note by hand | yes |
+| GET | /documents | Your documents, paginated, optionally of one type | yes |
+| GET | /documents/stats | Your spending by category over a period | yes |
+| GET | /documents/{id} | One of your documents: fields, lines, confidence and source of every value | yes |
+| PATCH | /documents/{id} | Edit the fields and lines of a document that needs review | yes |
+| DELETE | /documents/{id} | Delete one of your documents, returns 204 with no body | yes |
+| POST | /documents/{id}/unconfirm | Return a verified document to review | yes |
+| GET | /documents/{id}/audit | Who changed what in a document, and when | yes |
+| GET | /vat-rates | VAT rates with the dates they apply | no |
 | POST | /categories | Create a category | yes |
 | GET | /categories | List categories | no |
 | GET | /ping | Health check | no |
 
 Response codes:
 
-- 400: an item refers to a category that doesn't exist;
+- 400: a line refers to a category or a VAT rate that doesn't exist;
 - 401: no token, a broken or expired token, a refresh token that is unknown, already used or expired, wrong email or password at sign-in, or the token's user no longer exists;
-- 404: the receipt doesn't exist or belongs to someone else;
-- 409: the email is already registered, or a category with that name already exists;
-- 422: the data failed validation (including `null` for `items` or `purchased_at` when editing a receipt), the text couldn't be parsed as a receipt, or the period bounds have no time zone or the end comes before the start;
-- 503: the model service is unavailable.
+- 404: the document doesn't exist or belongs to someone else;
+- 409: the email is already registered, or a category with that name already exists; the document was changed in another window (an old `version`); the action isn't available in the document's current status;
+- 422: the data failed validation (an amount with more than two decimals or above the limit, a quantity of zero or with more than three decimals, a BIN that isn't twelve digits, an impossible date, a field that belongs to the other document type, a category in a Z-2 line, more than 500 lines), or the period bounds have no time zone or the end comes before the start.
 
 ## Examples
 
 All requests below are sent with the `Authorization` header.
 
-Parsing text. The service sends the text to a language model together with the list of existing categories and returns structured data. Nothing is written to the database at this step: the client checks the result first and then sends it through the regular `POST /receipts`. The model only picks categories from the list it was given and uses null when none fit.
+Entering a receipt. `type` is `receipt` or `z2`, `fields` holds the header fields and `lines` the lines. Everything is optional, so a half-filled draft can be saved. A field of the other type is a 422. A date and time without a time zone, as printed on a receipt, is read in `APP_TIMEZONE`, and one with a zone is converted to it. A line's `quantity` is 1 if you leave it out. `discount` on a line and on the receipt is optional, and the amount of a line is meant to be quantity × price − discount. The service doesn't check that the arithmetic and the total add up yet: automatic checks come in the next stage.
+
+You don't specify the owner; the service takes it from the token.
 
 ```json
-POST /receipts/parse
+POST /documents
 
 {
-  "text": "magnum\nmilk 450\nbread 200\ntotal 650"
-}
-```
-
-```json
-200 OK
-
-{
-  "shop": "magnum",
-  "total": "650",
-  "items": [
-    {"name": "milk", "price": "450", "category_id": 1},
-    {"name": "bread", "price": "200", "category_id": 2}
+  "type": "receipt",
+  "fields": {
+    "seller_name": "Magnum",
+    "seller_bin": "000740001307",
+    "issued_at": "2026-09-26T19:12:03",
+    "total": 650,
+    "payment_method": "card"
+  },
+  "lines": [
+    {"name": "milk", "quantity": 2, "price": 225, "amount": 450, "category_id": 1},
+    {"name": "bread", "price": 200, "amount": 200}
   ]
 }
 ```
 
-If the text doesn't look like a receipt, you get 422. If the model service didn't answer, 503.
-
-Creating a receipt. `category_id` on an item is optional. A default set of categories is added by a migration on first run, and you can add your own through `POST /categories`. The purchase time goes in `purchased_at` and must include a time zone. If you leave it out, the time the record was created is used, so for receipts from earlier days it's better to set it.
-
-You don't specify the receipt's owner; the service takes it from the token.
-
-```json
-POST /receipts
-
-{
-  "shop": "Magnum",
-  "total": 650,
-  "purchased_at": "2026-09-26T19:12:03Z",
-  "items": [
-    {"name": "milk", "price": 450, "category_id": 1},
-    {"name": "bread", "price": 200}
-  ]
-}
-```
-
-The response is the saved receipt. Each item shows its category name instead of the id, and next to the receipt total there are two computed fields: `calculated_total`, the sum of the items, and `discrepancy`, the difference between that sum and the total. A positive `discrepancy` means the items together cost more than the receipt says.
+The response is the saved document. Every value comes with its confidence (0 to 1) and its source: `user` for what a person typed, `computed` for what the service filled in itself (the default quantity), and in later stages `ocr_llm`, `ocr_rules` and `qr`. All fields of the type are listed, the empty ones with nulls. Amounts and quantities are strings, so no precision is lost. `status_name` is the status in Russian for the interface. `checks` and `pages` stay empty until later stages.
 
 ```json
 201 Created
 
 {
   "id": 1,
-  "shop": "Magnum",
-  "total": "650.00",
-  "purchased_at": "2026-09-26T19:12:03Z",
-  "items": [
-    {"name": "milk", "price": "450.00", "category_name": "food"},
-    {"name": "bread", "price": "200.00", "category_name": null}
+  "type": "receipt",
+  "status": "needs_review",
+  "status_name": "требует проверки",
+  "source": "manual",
+  "version": 1,
+  "confirmed_at": null,
+  "warnings_count": 0,
+  "fields": {
+    "seller_name": {"value": "Magnum", "confidence": 1.0, "source": "user"},
+    "issued_at": {"value": "2026-09-26T19:12:03+05:00", "confidence": 1.0, "source": "user"},
+    "total": {"value": "650.00", "confidence": 1.0, "source": "user"},
+    "rnm": {"value": null, "confidence": null, "source": null}
+  },
+  "lines": [
+    {
+      "id": 1,
+      "position": 1,
+      "fields": {
+        "name": {"value": "milk", "confidence": 1.0, "source": "user"},
+        "quantity": {"value": "2.000", "confidence": 1.0, "source": "user"},
+        "price": {"value": "225.00", "confidence": 1.0, "source": "user"},
+        "amount": {"value": "450.00", "confidence": 1.0, "source": "user"},
+        "category_id": {"value": 1, "confidence": 1.0, "source": "user"}
+      }
+    }
   ],
-  "calculated_total": "650.00",
-  "discrepancy": "0.00"
+  "checks": [],
+  "pages": []
 }
 ```
 
-If the receipt has no total, `discrepancy` is `null`, since there's nothing to compare against.
+(The example is shortened: the real response lists every field.) A new document starts as `needs_review`. Confirming a document is a later stage, so for now only the receipts migrated from the old version are `verified`.
 
-Receipts come back in pages; set the page size and offset with `limit` and `offset`. By default you get the twenty most recent receipts, newest first.
+Entering a Z-2 delivery note. The field codes follow the form: `qty_released` is column 6, `amount_with_vat` column 8, `vat_amount` column 9, and `line_no` (column 1) is the position if you leave it out. A Z-2 line has no category. The organisation in the header of the form is the counterparty of the document. `vat_rate` is a code from `GET /vat-rates`.
+
+```json
+POST /documents
+
+{
+  "type": "z2",
+  "fields": {
+    "org_name": "ТОО Поставщик",
+    "org_bin": "000740001307",
+    "doc_number": "15",
+    "doc_date": "2026-03-01",
+    "recipient_name": "ИП Иванов",
+    "total_amount_with_vat": 120000,
+    "amount_in_words": "Сто двадцать тысяч тенге 00 тиын",
+    "prices_include_vat": true
+  },
+  "lines": [
+    {"name": "Цемент", "unit": "меш", "qty_to_release": 10, "qty_released": 10, "price": 6000, "amount_with_vat": 60000, "vat_amount": 6428.57, "vat_rate": "vat16"},
+    {"name": "Песок", "qty_released": 20, "price": 3000, "amount_with_vat": 60000}
+  ]
+}
+```
+
+Documents come back in pages; set the page size and offset with `limit` and `offset`. By default you get the twenty most recent documents, newest first. `type` keeps only receipts or only Z-2. The answer has `items`, with each document in full, and `total_count`, the number of documents that match.
 
 ```
-GET /receipts?limit=20&offset=0
+GET /documents?type=receipt&limit=20&offset=0
 ```
 
-Spending summary. Groups items by category over a period and sorts by amount. The bounds are optional; without them it covers all time.
+Editing a document. It works only while the status is `needs_review`, and the request has to say which `version` you saw. Only the fields you send change, and `null` clears a field. `lines` replaces the list: a line with an `id` is updated, one without an `id` is added, and one that isn't in the list is deleted. A line describes itself in full, so a value you leave out of it becomes empty. The response is the whole document after the change.
+
+```json
+PATCH /documents/1
+
+{
+  "version": 1,
+  "fields": {"total": 700, "seller_name": null},
+  "lines": [
+    {"id": 1, "name": "milk", "quantity": 2, "price": 230, "amount": 460},
+    {"name": "cheese", "price": 240, "amount": 240}
+  ]
+}
+```
+
+- If the document was changed after the version you saw (another browser tab, say), you get 409 "Документ изменён в другом окне, обновите страницу" and nothing is saved. Every change raises `version` by one.
+- In any other status you get 409 "Действие недоступно в статусе <name>".
+- A value that changed gets confidence 1.0 and the source `user`. The values you didn't touch keep their own confidence and source.
+- A request after which nothing differs from what is stored isn't a change: the version doesn't grow and the journal gets no entry.
+- A line `id` that isn't one of the document's lines, a repeated one, or a field the type doesn't have gives 422 with the place of the error, such as `["body", "lines", 0, "id"]`.
+- A category or a VAT rate that doesn't exist gives 400. The whole edit runs in one transaction, so nothing changes, journal included.
+
+Returning a verified document to review. Without it a verified document can't be edited.
 
 ```
-GET /receipts/stats?period_start=2026-09-01T00:00:00Z&period_end=2026-10-01T00:00:00Z
+POST /documents/1/unconfirm
+```
+
+The answer is the document, now `needs_review`, with a higher `version`. For a document in any other status the answer is 409.
+
+The journal. Every change leaves an entry made in the same transaction as the change.
+
+```json
+GET /documents/1/audit
+
+[
+  {
+    "id": 1, "created_at": "2026-09-26T14:12:05Z", "actor": "user", "action": "created",
+    "field_path": null, "old_value": null, "new_value": null,
+    "details": {"source": "manual"}, "request_id": "9b1c0f0e-..."
+  },
+  {
+    "id": 2, "created_at": "2026-09-26T14:20:41Z", "actor": "user", "action": "field_changed",
+    "field_path": "fields.total", "old_value": "650.00", "new_value": "700.00",
+    "details": null, "request_id": "3f7a52d1-..."
+  }
+]
+```
+
+`field_path` is `fields.<code>` for a header field, `lines[2].price` for a value in a line (positions count from 1, and Z-2 lines use the form's codes) and `lines.order` when lines were reordered. The actions are `created`, `field_changed`, `line_added`, `line_deleted`, `unconfirmed` and `deleted`; later stages add more. `request_id` is the one from the `X-Request-ID` header of the request that made the change, so the entry can be found in the logs.
+
+Deleting a document. Only its owner can do it, in any status. The document goes away together with its lines, and the response has no body.
+
+```
+DELETE /documents/1
+```
+
+```
+204 No Content
+```
+
+If the document doesn't exist or belongs to someone else, the answer is 404, the same as for `GET`. The journal doesn't go away: it gets a `deleted` entry that holds the whole document (the filled fields with their confidence and source, and the lines), enough to restore it by hand. The journal of a deleted document is no longer reachable through the API.
+
+Spending summary. Sums the line amounts of receipts by category over a period and sorts by amount. The bounds are optional; without them it covers all time.
+
+```
+GET /documents/stats?period_start=2026-09-01T00:00:00Z&period_end=2026-10-01T00:00:00Z
 ```
 
 ```json
@@ -239,66 +326,46 @@ GET /receipts/stats?period_start=2026-09-01T00:00:00Z&period_end=2026-10-01T00:0
 ]
 ```
 
-The start of the period is included and the end isn't. That way neighbouring periods don't overlap and a receipt on the boundary isn't counted twice. Items without a category get their own row with `category_name` set to `null`.
+The start of the period is included and the end isn't. That way neighbouring periods don't overlap and a receipt on the boundary isn't counted twice. The period is compared by the receipt's date and time as a moment. Lines without a category get their own row with `category_name` set to `null`. Only verified receipts count; add `include_unverified=true` to include those that wait for review. Z-2 delivery notes, lines without an amount and other users' receipts are never counted.
 
-Editing a receipt. Only the fields sent in the request change, everything else stays as it was. If you send `items`, the old items are deleted and the new ones are written in their place; there's no way to change a single item on its own. The response is the whole receipt after the change.
+VAT rates. The reference is shared by all users and has no roles, so it isn't changed through the public API. It's read with `GET /vat-rates` and changed with a command:
 
-```json
-PATCH /receipts/1
-
-{
-  "shop": "Small",
-  "items": [
-    {"name": "kefir", "price": 380, "category_id": 1}
-  ]
-}
+```bash
+docker compose exec api python manage.py vat-rates list
+docker compose exec api python manage.py vat-rates add --code vat10 --name "10%" --percent 10 --from 2027-01-01
+docker compose exec api python manage.py vat-rates close --code vat16 --to 2026-12-31
 ```
 
 ```json
-200 OK
+GET /vat-rates
 
-{
-  "id": 1,
-  "shop": "Small",
-  "total": "650.00",
-  "purchased_at": "2026-09-26T19:12:03Z",
-  "items": [
-    {"name": "kefir", "price": "380.00", "category_name": "food"}
-  ],
-  "calculated_total": "380.00",
-  "discrepancy": "-270.00"
-}
+[
+  {"code": "vat16", "name": "16%", "percent": "16.00", "valid_from": "2026-01-01", "valid_to": null},
+  {"code": "vat12", "name": "12%", "percent": "12.00", "valid_from": null, "valid_to": "2025-12-31"},
+  {"code": "novat", "name": "Без НДС", "percent": null, "valid_from": null, "valid_to": null}
+]
 ```
 
-`shop` and `total` can be cleared by sending `null`. `items` and `purchased_at` can't: `null` gives 422, and so does an empty item list. Someone else's receipt or a missing one gives 404, and an item with a category that doesn't exist gives 400. The whole edit runs in one transaction, so if the request fails on the items, the receipt fields stay unchanged too.
-
-Deleting a receipt. Only its owner can do it. The receipt goes away together with all its items, and the response has no body.
-
-```
-DELETE /receipts/1
-```
-
-```
-204 No Content
-```
-
-If the receipt doesn't exist or belongs to someone else, the answer is 404, the same as for `GET`. Deleting a receipt twice gives 204 the first time and 404 the second.
+`valid_from` and `valid_to` are included in the period, and an empty one means no limit. Five rates are added by a migration: 12% until 31.12.2025, 16% and 5% from 01.01.2026, 0% and "no VAT".
 
 ## Data schema
 
-Five tables:
+Nine tables:
 
 - `users`: email (unique regardless of letter case), password hash, registration time;
-- `receipts`: the receipt itself, meaning its owner, purchase time, shop and total;
-- `items`: the receipt's line items, pointing to the receipt and, if set, to a category;
+- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, later `web` and `telegram`), a version for edits, all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
+- `document_lines`: the lines of both types in one table, with the confidence and source of every value;
+- `document_pages` and `document_checks`: the pages of the source file and the results of automatic checks. They stay empty until later stages;
+- `document_audit`: the journal of changes;
+- `vat_rates`: the VAT rates and the dates they apply;
 - `categories`: the list of categories, shared by all users;
 - `refresh_tokens`: hashes of issued refresh tokens, with their owners and expiry times.
 
-The foreign keys from items to receipts, from receipts to users and from refresh tokens to users are `ON DELETE CASCADE`. So when a receipt is deleted, Postgres removes its items in the same transaction, and the code only has to delete one row. Deleting a user takes their receipts and tokens with them in the same way.
+The foreign keys from documents to users, from lines, pages and checks to documents, and from refresh tokens to users are `ON DELETE CASCADE`. So when a document is deleted, Postgres removes its lines in the same transaction, and the code only has to delete one row. Deleting a user takes their documents and tokens with them in the same way. `document_audit` has no foreign key to `documents` on purpose, so the journal outlives a deleted document. It belongs to a user (`owner_id`) and goes away with them.
 
-Items are read with a `LEFT JOIN` on categories, so an item without a category doesn't disappear from the response; its `category_name` is just empty.
+Lines are read with a `LEFT JOIN` on categories in the summary, so a line without a category doesn't disappear; its `category_name` is just empty.
 
-The category list is filled by a migration: sixteen categories, enough for an ordinary supermarket receipt. New ones are added through the API, and text parsing works with whatever is in the database at the moment of the request.
+The category list is filled by a migration: sixteen categories, enough for an ordinary supermarket receipt. New ones are added through the API.
 
 ## Design decisions
 
@@ -310,41 +377,55 @@ The category list is filled by a migration: sixteen categories, enough for an or
 
 **Refresh token rotation.** Every refresh deletes the old token and gives the client a new one. The delete and the expiry check are a single `DELETE ... RETURNING` query, so two simultaneous requests with the same token can't both get a new pair. Deleting the old token and saving the new one happen in one transaction, and if the save fails, the old token keeps working.
 
-**The receipt's owner comes from the token.** There is no `user_id` field in the request body. If there were, anyone could put in someone else's id and create receipts in their name. The server reads the id from the signed token, and the client can't change it.
+**The document's owner comes from the token.** There is no `user_id` field in the request body. If there were, anyone could put in someone else's id and create documents in their name. The server reads the id from the signed token, and the client can't change it.
 
-**Someone else's receipt returns 404, not 403.** A 403 would say "this receipt exists, but it isn't yours", confirming that it exists, and by walking through ids you could find out how many receipts there are. A 404 looks the same for a receipt that belongs to someone else and one that doesn't exist, so it gives nothing away. Every receipt query filters by `user_id` right in SQL, so the code never even touches other people's data.
+**Someone else's document returns 404, not 403.** A 403 would say "this document exists, but it isn't yours", confirming that it exists, and by walking through ids you could find out how many documents there are. A 404 looks the same for a document that belongs to someone else and one that doesn't exist, so it gives nothing away. Every document query filters by `user_id` right in SQL, so the code never even touches other people's data. The journal is read the same way.
 
 **The same answer for a wrong email and a wrong password.** If "no such email" and "wrong password" were different responses, you could check whether a particular person has an account. So both cases return the same thing: 401, "wrong email or password". The response time is the same too. If the email is unknown, the password is checked against a precomputed dummy hash made with the same argon2 settings, so sign-in always runs exactly one argon2 check, and a slightly faster answer doesn't give away that the account doesn't exist.
 
 **Separate models for registration and sign-in.** Registration checks that the password is 8 to 128 characters long. Sign-in only checks the upper limit. If sign-in also enforced the minimum, a short password would get a 422 instead of a 401, and the response would hint at the password rules. The upper limit applies everywhere: argon2 is slow, and a password several megabytes long would tie up the server.
 
-**Which foreign key failed is read from the constraint name.** When a receipt is created, the database can refuse for two reasons: the category doesn't exist, or the user doesn't exist (for example, they were deleted while their token was still valid). Postgres reports which constraint failed, and based on its name the service answers 400 in the first case and 401 in the second.
+**Which foreign key failed is read from the constraint name.** When a document is created or edited, the database can refuse for three reasons: a category doesn't exist, a VAT rate doesn't exist, or the user doesn't exist (for example, they were deleted while their token was still valid). Postgres reports which constraint failed, and based on its name the service answers 400 for the first two and 401 for the last one.
 
 **NUMERIC instead of float for money.** `float` stores numbers in binary, and some decimal fractions can't be written in it exactly. That's where the classic `0.1 + 0.2 = 0.30000000000000004` comes from. On one receipt you won't notice, but across many transactions the error adds up. `NUMERIC` stores decimals exactly.
 
-**Two queries instead of N+1 when reading a list.** If you fetch the receipts and then query each receipt's items in a loop, twenty receipts cost twenty-one database queries. Here it's always two: first the receipts, then the items for all of them at once with `ANY`, grouped by receipt in Python. A single query with a `JOIN` doesn't fit either: the receipt data would repeat on every row, and the nested structure would still have to be built by hand.
+**Fields are stored as JSON, and some of them are copied into columns.** A receipt and a Z-2 have different fields (a dozen against about thirty), and the set keeps changing. A column for each would mean a migration for every change, so all fields of a document live in one `fields` column of type JSONB, each as `{value, confidence, source}`. Filters and sorting want ordinary indexed columns, though, so the few fields the registry needs (number, date, counterparty name and BIN, total, VAT total, fiscal sign) are also copied into columns. One function makes the copy on every write, and it is never edited separately, so the two can't disagree.
 
-**TIMESTAMPTZ instead of TIMESTAMP.** `TIMESTAMPTZ` stores a point in time in UTC and returns it in whatever time zone is needed. `TIMESTAMP` stores just the numbers on the clock with no zone, so two moments from different zones become indistinguishable. That's why both the purchase time and the period bounds are accepted only with an explicit time zone. Otherwise the database would fill in the zone from the connection settings, and the result would depend on how the server is configured.
+**One table of lines for both document types.** A receipt line and a Z-2 line share most of their data: name, quantity, price, amount, VAT. They live in one table, and the Z-2 graph names exist only in the API: graph 6 ("released") is stored in `quantity` and graph 8 ("amount with VAT") in `amount`. That way the registry, the search by line name and the Excel export are written once. Positions are unique within a document, but the check runs at the end of the transaction, so lines can swap places in one edit.
+
+**Every value carries its confidence and source.** Recognition, which comes in later stages, won't be right every time, and the person has to see which fields to look at. So each value is stored with a confidence from 0 to 1 and a source: `user` for what a person typed, `computed` for what the service filled in itself (the default quantity of 1), and later `ocr_llm`, `ocr_rules` and `qr`. A value a person changes becomes `user` with confidence 1.0, and the values they didn't touch keep what they had.
+
+**Two queries instead of N+1 when reading a list.** If you fetch the documents and then query each document's lines in a loop, twenty documents cost twenty-one database queries. Here it's two: first the documents, then the lines for all of them at once with `ANY`, grouped by document in Python. The total for the page is one more query.
+
+**TIMESTAMPTZ instead of TIMESTAMP.** `TIMESTAMPTZ` stores a point in time in UTC and returns it in whatever time zone is needed. `TIMESTAMP` stores just the numbers on the clock with no zone, so two moments from different zones become indistinguishable. That's why the period bounds of the summary are accepted only with an explicit time zone. Otherwise the database would fill in the zone from the connection settings, and the result would depend on how the server is configured.
+
+**A time without a zone is read in `APP_TIMEZONE`.** A receipt prints the time with no zone, so you can't demand one from the person typing it. A date and time without a zone is read in the zone from `APP_TIMEZONE` (`Asia/Almaty` by default), and one with a zone is converted to it. The receipt's date in the registry is the local one: a receipt at 01:00 on 2 March in Almaty is still 1 March in UTC. The `tzdata` package is in the dependencies on purpose: the slim Python image has no system time zone database, and older databases still put Almaty at UTC+6 instead of UTC+5.
 
 **Validation on two levels.** Pydantic rejects bad data at the API boundary and returns a 422 naming the field. `CHECK` constraints in the database keep garbage out of the tables even if someone writes to them bypassing the API, from a script or psql.
 
+**A value that passed the schema can't break the database.** The limits in the schemas match the columns: amounts up to 9 999 999 999 999,99 with two decimals, quantities with three, years from 1900 to 2100, a BIN of exactly twelve digits. Text can't contain the NUL character or a lone surrogate, because Postgres refuses those in text and in JSON, and without a check such a string would end in a 500. An error in the data is always a 422 that names the field. A BIN with a wrong check digit is still saved: that is a remark for the person (the checks of the next stage), not a reason to refuse a recognised document with a typo in it.
+
 **Connection pool.** Opening a connection to Postgres takes tens of milliseconds, while a query itself takes about one. Opening a connection per request would spend almost the whole response time on that, and under load the database would drown in new processes. The pool keeps connections ready: a request takes a free one, does its work and gives it back.
 
-**Language model failures.** A request to the model can fail in many ways: a timeout, a rate limit, an error on their side, a response in an unexpected format. All of this comes down to two exceptions of our own: "the text couldn't be parsed" and "the service is unavailable". The client gets a 422 or a 503 and knows whether retrying makes sense. The call to the model is async, so while the service waits for an answer it keeps serving other requests.
+**Edits are protected by a version and a row lock.** Two windows with the same document open must not overwrite each other. Every document has a `version` that grows with every change, and `PATCH` has to say which version it saw. The document's row is locked with `SELECT ... FOR UPDATE` for the length of the edit, so two simultaneous edits go one after the other: the second sees the new version and gets 409, and the first one's changes stay.
 
-**Categories only from the list.** If the model could name categories freely, the list would fill up with synonyms like "food", "groceries", "nutrition", and the stats built on them would fall apart. So the model gets the list of existing categories and picks only from it. If nothing fits, the item stays without a category. A separate "other" category would be indistinguishable from the case where the model simply failed.
+**An edit changes only what changed.** Fields that aren't in the request aren't touched, and `null` clears a field (Pydantic remembers which fields actually arrived, so a missing field and `null` are different things). Lines are replaced as a list, but by id: a line with an `id` is updated, one without is added, one that is missing is deleted. So the journal can say "the price in line 3 changed from 225 to 230" instead of "everything was deleted and written again", and the values nobody touched keep their confidence and source. A request after which nothing differs isn't a change: the version doesn't grow and the journal gets no entry.
 
-**Caching parse results.** A request to the model costs money and takes a few seconds, while the same text always parses the same way. The result goes into Redis for a day, keyed by a hash of the text together with the category list: if the list changes, the old result is no longer valid because it holds old ids. The expiry is there for a different reason: the prompt and the model change over time, and a record kept forever would eventually return a result built by rules the code no longer has. The service works without Redis too; it just goes to the model every time and answers more slowly.
+**The journal is written in the same transaction as the change.** An entry exists if and only if the change happened: a rollback removes both. The journal has no foreign key to the documents, so it outlives a deleted document, and the `deleted` entry holds the whole document (filled fields with their confidence and source, and the lines), enough to restore it by hand. Only the owner reads it, and a deleted document's journal can no longer be reached through the API.
 
-**PATCH tells a missing field from `null`.** Pydantic remembers which fields actually came in the request, and only those go to the database, via `model_dump(exclude_unset=True)`. Without that, `{"shop": "Small"}` would wipe the other fields, since their default in the model is `None`. The receipt row is locked with `SELECT ... FOR UPDATE` during the edit, so two PATCH requests at the same time can't overwrite each other's changes.
+**A status changes with one conditional UPDATE.** `UPDATE documents SET status = new WHERE id = ... AND status = ANY(allowed)`: the check and the change can't be separated by another request. When two actions compete for one document (say "confirm" and "recognise again"), the second waits for the row, sees the new status, updates nothing and gets 409 that names the status. The table of allowed transitions follows the specification and lives in code, and asking for a transition outside it is a programming error, not a user error. Every status change also raises the version.
 
-**Indexes.** The summary selects receipts by `purchased_at`, the list is sorted by it, and every receipt query filters by `user_id`. Both columns are indexed. Without the indexes the database would read the whole table and check every row. With a thousand receipts you won't notice; with a million it takes seconds. The price of an index is disk space and slightly slower inserts.
+**Receipts became documents without changing ids.** The migration moves every old receipt into a manual receipt document and every item into a line, with the same ids, and moves the sequences past them. So `downgrade` brings the old tables back exactly, and new documents don't clash with migrated ones. A receipt without a total goes to "needs review" instead of "verified", because the total is required for confirmation. `downgrade` stops without changing anything if a document doesn't fit the old tables (no date, a line without a name or with a zero amount, a number that is too large) and names the documents instead of losing data silently. Documents that aren't manual receipts (Z-2 and everything uploaded later) don't fit the old tables and stay.
+
+**Indexes.** The registry filters documents by owner and sorts them by creation time, the summary selects by the receipt's time, and later stages will filter by date and status and look for duplicates by fiscal sign or by BIN, number and date. All of these are indexed together with `user_id`. A search by part of a name uses a trigram index (`pg_trgm`), which works for Cyrillic and Kazakh letters too. Without indexes the database would read the whole table and check every row. With a thousand documents you won't notice; with a million it takes seconds. The price of an index is disk space and slightly slower inserts.
+
+**What isn't supported yet.** A return receipt looks like an ordinary one, so its amount would be added to the spending instead of subtracted: refunds aren't supported. A discount on the whole receipt isn't spread over the lines, so the category summary adds up line amounts (each already net of its own discount) and can exceed the receipts' totals by the receipt-level discount.
 
 ## Logs
 
 Every service writes JSON to stdout, one object per line, so logs can be searched by field. A line has `timestamp` (UTC, ISO 8601), `level`, `service`, `message` and, when they are known, `request_id`, `user_id`, `duration_ms` and a few more fields (`document_id`, `job_id`, `stage`, `external_service` and others) that later stages will use. The level is set by `LOG_LEVEL` in `.env`, `INFO` by default. Migrations write their logs in the same format.
 
-Each HTTP request leaves exactly one line: the method, the path template (`/receipts/{receipt_id}`, not the real address), the status and the duration. Addresses that match no route are logged as `<unmatched>`.
+Each HTTP request leaves exactly one line: the method, the path template (`/documents/{document_id}`, not the real address), the status and the duration. Requests that work with one document also carry its `document_id`. Addresses that match no route are logged as `<unmatched>`.
 
 Every response carries an `X-Request-ID` header. If the client sends its own id and it is up to 64 characters of letters, digits and hyphens, the server keeps it. Otherwise it makes up a UUID. The id goes into every log line of that request, including ones written from background threads, so a single search by `request_id` follows a request through the system.
 
@@ -382,21 +463,27 @@ The tests take the database address and the Redis address from `pytest.ini` (the
 
 Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD` and `REDIS_PASSWORD` to be set there.
 
-The tests live in `tests/`, one file per resource (`test_auth.py`, `test_receipts.py`, `test_receipts_stats.py`, `test_receipts_parse.py`, `test_categories.py`) plus `test_config.py`, `test_logging.py`, `test_migrations.py` and `test_system.py`.
+The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_vat_rates.py`) plus `test_document_schemas.py`, `test_document_registry.py`, `test_config.py`, `test_logging.py`, `test_migrations.py` and `test_system.py`.
 
 What's covered:
 
-- creating, reading, editing and deleting receipts, pagination, categories, discrepancy calculation, the period summary;
+- entering a receipt and a Z-2, reading them back, the list with pagination and the type filter, and the journal entry of every change;
+- editing: single fields, clearing with `null`, replacing lines by id, reordering, what keeps its confidence and source, an old version (including two simultaneous edits of which exactly one goes through), a wrong status, and the rollback of the whole edit on a bad category or VAT rate;
+- deleting with the snapshot in the journal, and the status transitions of the specification, including two competing actions;
+- the schemas of the fields: money, quantity, BIN, dates, and the text limits that match the database;
+- the VAT rate reference, the `manage.py` command and picking the rate that applies on a date;
+- the spending summary: the period boundaries, statuses, and that Z-2 and other users' receipts are left out;
 - input validation and error codes;
-- text parsing, with the model replaced by a fake so the tests never call OpenAI;
+- that `llm.py` and `cache.py` aren't connected to any route now and have no tests: stage 4 rewrites them together with recognition;
 - registration, sign-in, `/me`, token refresh, single use of a refresh token, expired and unknown refresh tokens, sign-out, a duplicate email in any letter case, email and password length right at the limit and one step past it;
 - that sign-in runs exactly one argon2 check whether the password is right, wrong or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
 - that the password hash never shows up in any response;
 - that every protected endpoint returns 401 without a token;
 - broken tokens: garbage instead of a token, a token with one character changed, a token signed with a different key, one without `sub` and one with a non-numeric `sub`, plus an expired token and malformed headers;
-- that a user can't see someone else's receipt by id, in the list or in the summary, and can't edit or delete it;
-- that a failed PATCH rolls back the whole edit, receipt fields included;
+- that a user can't see someone else's document by id, in the list, in the journal or in the summary, and can't edit, unconfirm or delete it;
 - configuration: every problem is reported at once without printing secret values, the service refuses to start with an empty or short `JWT_SECRET`, and `.env.example` lists every variable of the spec and contains no secrets;
+- the migration of receipts into documents: the same ids, a receipt without a total goes to review, the category summary is the same before and after, `downgrade` brings back the same rows and refuses documents that don't fit;
+- the tables of documents: constraints, cascades, the journal outliving a document, and a search that ignores case for Russian and Kazakh letters;
 - the email migration: lowercasing, stopping on accounts that differ only in letter case (nothing is changed, the message has ids but no emails), `downgrade`, and the database rejecting such duplicates;
 - logs: the `X-Request-ID` header (kept, replaced when invalid, present on 200, 401, 404, 422 and 500 responses), exactly one record per request with the path template, a 500 for an unhandled error in a sync and an async route with the details only in the log, the request id inside records written from an async route, and that passwords and tokens never reach the logs through the whole sign-in, refresh and sign-out flow; the formatter and the secret masking are tested on their own.
 
@@ -406,8 +493,12 @@ CI runs on every push: a check that the lock files are up to date, then ruff, my
 
 ## Plans
 
+- Confirmation and automatic checks: arithmetic of lines and totals, VAT, the BIN check digit, the amount in words, duplicates.
+- The registry with search and filters, and the Excel export.
+- Receiving files (web upload and a Telegram bot) and recognition of a photo or a scan with OCR and a language model.
+- A web interface.
 - Scheduled cleanup of expired refresh tokens: an expired token is rejected, but it stays in the table.
-- Rate limiting for sign-in attempts and model requests.
+- Rate limiting for sign-in attempts.
 
 ## License
 

@@ -7,7 +7,7 @@ Postgres умеет откатывать и DDL (DROP INDEX, CREATE INDEX).
 
 import importlib.util
 from collections.abc import Callable, Iterable, Iterator
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
@@ -558,7 +558,6 @@ def test_trigram_extension_is_installed(conn: sa.Connection):
 
 MOVE = "move_receipts_to_documents"
 OLD_TABLES = {"receipts", "items"}
-UTC = timezone.utc  # noqa: UP017
 
 
 def to_old_schema(conn: sa.Connection) -> ModuleType:
