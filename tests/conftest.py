@@ -1,4 +1,11 @@
+import os
+import secrets
 from collections.abc import Callable, Iterator
+from pathlib import Path
+
+# Секрет JWT для тестов создаётся заново при каждом запуске и нигде не хранится.
+# Он должен появиться до первого импорта config, иначе config не даст запуститься.
+os.environ["JWT_SECRET"] = secrets.token_urlsafe(48)
 
 import psycopg
 import pytest
@@ -10,12 +17,14 @@ from fastapi.testclient import TestClient
 from api import app
 from config import DATABASE_URL, REDIS_URL
 
+ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
+
 redis_client = redis.Redis.from_url(REDIS_URL)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def apply_migrations_head() -> None:
-    command.upgrade(Config("alembic.ini"), "head")
+    command.upgrade(Config(str(ALEMBIC_INI)), "head")
 
 
 @pytest.fixture(scope="session")

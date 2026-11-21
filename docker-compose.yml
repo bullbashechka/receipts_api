@@ -1,3 +1,8 @@
+# Пароли берутся из .env (образец: .env.example). Compose читает файл целиком,
+# поэтому POSTGRES_PASSWORD и REDIS_PASSWORD нужны при любой команде, в том числе для тестов.
+# Базы и Redis слушают только 127.0.0.1: из локальной сети до них не достучаться.
+# Готовность Postgres проверяется по TCP (-h 127.0.0.1): при первом запуске образ сначала поднимает
+# временный сервер только на unix-сокете, и проверка по сокету сообщила бы «готов» слишком рано.
 services:
   api:
     build: .
@@ -7,37 +12,65 @@ services:
       db:
         condition: service_healthy
       cache_redis:
-        condition: service_started
+        condition: service_healthy
     env_file: .env
     environment:
-      DATABASE_URL: postgresql://postgres:secret@db:5432/receipts
-      REDIS_URL: redis://cache_redis:6379/0
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}@db:5432/receipts
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Задайте REDIS_PASSWORD в .env}@cache_redis:6379/0
+
   db:
     image: postgres:16
     environment:
-      POSTGRES_PASSWORD: secret
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}
       POSTGRES_DB: receipts
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - db_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "postgres"]
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
       interval: 2s
       retries: 10
-      
+
+  # Тестовая база одноразовая и живёт в памяти: быстрее, не занимает диск и не хранит
+  # старый пароль между запусками. Пароль фиксированный, потому что порт открыт только локально.
   test_db:
     image: postgres:16
     environment:
       POSTGRES_PASSWORD: secret
       POSTGRES_DB: receipts_test
     ports:
-      - "5433:5432"
-  
+      - "127.0.0.1:5433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1"]
+      interval: 2s
+      retries: 10
+
+  # Пароль передаётся через переменную окружения, а не аргументом: так он не виден в списке процессов.
   cache_redis:
     image: redis:7-alpine
+    command: sh -c 'exec redis-server --requirepass "$$REDIS_PASSWORD" --appendonly yes'
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Задайте REDIS_PASSWORD в .env}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 2s
+      retries: 10
+
+  # Redis для тестов: без пароля, без записи на диск, на своём порту (6380).
+  test_redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6380:6379"
 
 volumes:
   db_data:
+  redis_data:

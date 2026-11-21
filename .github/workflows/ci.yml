@@ -4,15 +4,35 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  lock:
+    # requirements*.txt должны быть результатом ./scripts/lock.sh над текущими requirements*.in
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Пересобрать lock-файлы
+        run: ./scripts/lock.sh
+
+      - name: Lock-файлы актуальны
+        run: |
+          if ! git diff --exit-code -- requirements.txt requirements-dev.txt; then
+            echo "::error::requirements*.in изменены без пересборки lock-файлов. Запустите ./scripts/lock.sh и закоммитьте результат."
+            exit 1
+          fi
+
   test:
     runs-on: ubuntu-latest
 
     services:
-      cache_redis:
+      test_redis:
         image: redis:7-alpine
         ports:
-          - "6379:6379"
+          - "6380:6379"
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -26,7 +46,7 @@ jobs:
         ports:
           - 5433:5432
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -37,17 +57,24 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
 
       - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
+        # requirements-dev.txt уже включает все зависимости приложения
+        run: pip install -r requirements-dev.txt
 
       - name: Apply migrations
         env:
           DATABASE_URL: postgresql://postgres:secret@localhost:5433/receipts_test
-          JWT_SECRET: SCXrL4aJLKoasuZc-Q4iNaQytnoloS_yebRG08G-3Te
         run: alembic upgrade head
+
+      - name: Migrations are reversible
+        env:
+          DATABASE_URL: postgresql://postgres:secret@localhost:5433/receipts_test
+        run: |
+          alembic downgrade base
+          alembic upgrade head
 
       - name: Lint
         run: |

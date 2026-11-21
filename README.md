@@ -10,7 +10,7 @@ Every user sees only their own receipts. You sign in with email and password, an
 
 ## Stack
 
-Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, Docker, pytest.
+Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, Docker, pytest, pip-tools (dependency lock files).
 
 ## Running it
 
@@ -20,11 +20,13 @@ cd receipts_api
 cp .env.example .env
 ```
 
-Before the first run, set `JWT_SECRET` in `.env`. It is the key that signs tokens. Don't leave it empty: anyone can forge a token signed with an empty key. You can generate one like this:
+Fill in the empty secrets in `.env`. Generate each one with `openssl rand -hex 32`:
 
-```bash
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
+- `POSTGRES_PASSWORD`: the database password;
+- `REDIS_PASSWORD`: the Redis password;
+- `JWT_SECRET`: the key that signs tokens. It must be at least 32 characters long. If it is empty or too short, the service refuses to start and says why, because a token signed with a weak key can be forged by anyone.
+
+The passwords are inserted into connection addresses, so use letters and digits (the hex string from the command above is fine). If you pick a password by hand, encode special characters in it (`@` becomes `%40`). At startup the service checks the addresses and names the problem if one doesn't parse.
 
 Parsing receipt text needs an OpenAI key in `OPENAI_API_KEY`. Everything else works without it.
 
@@ -34,16 +36,18 @@ Then start everything in Docker:
 docker compose up -d --build
 ```
 
-Compose starts the API on port 8000, the main database on 5432, the test database on 5433 and Redis on 6379. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
+Compose starts the API on port 8000, the main database on 5432, the test database on 5433, Redis on 6379 and a separate Redis for tests on 6380. The databases and both Redis instances listen on `127.0.0.1` only, so nobody on the local network can reach them. Redis runs with a password and keeps its data in a volume. The test database lives in memory and is empty after every restart. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
+
+Postgres sets its password when the database is first created, and changing `POSTGRES_PASSWORD` later doesn't change it. If you ran the project before this setting existed, recreate the database with `docker compose down -v`. That deletes its data.
 
 API docs once it's running: http://127.0.0.1:8000/docs
 
-For development with auto-reload, run only the databases and Redis in Docker and the API on your machine:
+For development with auto-reload, run only the database and Redis in Docker and the API on your machine:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-docker compose up -d db test_db cache_redis
+docker compose up -d db cache_redis
 alembic upgrade head
 fastapi dev api.py
 ```
@@ -112,7 +116,7 @@ POST /auth/logout
 
 `GET /me` returns the id and email of the access token's owner.
 
-Emails are lowercased, so `User@Mail.com` and `user@mail.com` are the same account. An email can be up to 100 characters, a password from 8 to 128.
+Emails are lowercased, so `User@Mail.com` and `user@mail.com` are the same account. The database enforces this as well: two accounts whose emails differ only in letter case can't exist. An email can be up to 100 characters, a password from 8 to 128.
 
 In Swagger, click Authorize at the top of the page and paste the token without the word `Bearer`. Swagger then adds the header to every request.
 
@@ -284,7 +288,7 @@ If the receipt doesn't exist or belongs to someone else, the answer is 404, the 
 
 Five tables:
 
-- `users`: email (unique), password hash, registration time;
+- `users`: email (unique regardless of letter case), password hash, registration time;
 - `receipts`: the receipt itself, meaning its owner, purchase time, shop and total;
 - `items`: the receipt's line items, pointing to the receipt and, if set, to a category;
 - `categories`: the list of categories, shared by all users;
@@ -310,7 +314,7 @@ The category list is filled by a migration: sixteen categories, enough for an or
 
 **Someone else's receipt returns 404, not 403.** A 403 would say "this receipt exists, but it isn't yours", confirming that it exists, and by walking through ids you could find out how many receipts there are. A 404 looks the same for a receipt that belongs to someone else and one that doesn't exist, so it gives nothing away. Every receipt query filters by `user_id` right in SQL, so the code never even touches other people's data.
 
-**The same answer for a wrong email and a wrong password.** If "no such email" and "wrong password" were different responses, you could check whether a particular person has an account. So both cases return the same thing: 401, "wrong email or password".
+**The same answer for a wrong email and a wrong password.** If "no such email" and "wrong password" were different responses, you could check whether a particular person has an account. So both cases return the same thing: 401, "wrong email or password". The response time is the same too. If the email is unknown, the password is checked against a precomputed dummy hash made with the same argon2 settings, so sign-in always runs exactly one argon2 check, and a slightly faster answer doesn't give away that the account doesn't exist.
 
 **Separate models for registration and sign-in.** Registration checks that the password is 8 to 128 characters long. Sign-in only checks the upper limit. If sign-in also enforced the minimum, a short password would get a 422 instead of a 401, and the response would hint at the password rules. The upper limit applies everywhere: argon2 is slow, and a password several megabytes long would tie up the server.
 
@@ -336,14 +340,49 @@ The category list is filled by a migration: sixteen categories, enough for an or
 
 **Indexes.** The summary selects receipts by `purchased_at`, the list is sorted by it, and every receipt query filters by `user_id`. Both columns are indexed. Without the indexes the database would read the whole table and check every row. With a thousand receipts you won't notice; with a million it takes seconds. The price of an index is disk space and slightly slower inserts.
 
+## Logs
+
+Every service writes JSON to stdout, one object per line, so logs can be searched by field. A line has `timestamp` (UTC, ISO 8601), `level`, `service`, `message` and, when they are known, `request_id`, `user_id`, `duration_ms` and a few more fields (`document_id`, `job_id`, `stage`, `external_service` and others) that later stages will use. The level is set by `LOG_LEVEL` in `.env`, `INFO` by default. Migrations write their logs in the same format.
+
+Each HTTP request leaves exactly one line: the method, the path template (`/receipts/{receipt_id}`, not the real address), the status and the duration. Addresses that match no route are logged as `<unmatched>`.
+
+Every response carries an `X-Request-ID` header. If the client sends its own id and it is up to 64 characters of letters, digits and hyphens, the server keeps it. Otherwise it makes up a UUID. The id goes into every log line of that request, including ones written from background threads, so a single search by `request_id` follows a request through the system.
+
+An unexpected error returns 500 with the text `Внутренняя ошибка, код запроса <request_id>` ("Internal error, request code ..."). The traceback and the details go only to the log, under the same id, so the client never sees internals.
+
+Passwords, tokens and keys are never logged on purpose. As a second line of defense, a filter in the log formatter masks anything that looks like a secret (`password=...`, JWT, `Bearer ...`, a Telegram bot token, a password inside a URL) with `***`. The loggers of HTTP clients and of SQL are kept at `WARNING`, because they write request addresses (a Telegram address contains the bot token) and query parameters.
+
+## Dependencies and security checks
+
+`requirements.in` and `requirements-dev.in` list the direct dependencies. `requirements.txt` and `requirements-dev.txt` are generated from them by `pip-compile` and pin every package, transitive ones included, with hashes. So every machine, the Docker image and CI install exactly the same versions. Don't edit the `.txt` files by hand:
+
+```bash
+./scripts/lock.sh             # after changing a .in file
+./scripts/lock.sh --upgrade   # update everything to the latest allowed versions
+```
+
+The script runs inside a `python:3.12-slim` container, so it only needs Docker and gives the same result everywhere. The lock is built for Linux, so packages needed only on Windows (such as `colorama`) are not in it. CI runs the script again and fails if the result differs from what is committed.
+
+`httpx2` in the dev dependencies is deliberate: Starlette's `TestClient` uses it, and with plain `httpx` it only works through a deprecation warning.
+
+The `Security` workflow runs on every push and pull request, and also every Monday, because new vulnerabilities are found in dependencies even when our code hasn't changed:
+
+- `gitleaks` scans the whole git history for secrets. A test `JWT_SECRET` was committed to the history in the past. It has been removed from the code, but the history stays, so those three old findings are listed by fingerprint in `.gitleaksignore`. Any new finding fails the check. The old key must not be used on a real server;
+- `pip-audit` checks the pinned versions against vulnerability databases. A vulnerability that has no fixed version yet goes into `pip-audit-ignore.txt` with a reason and a review date. Locally you can run it with `./scripts/audit.sh` (it needs only Docker).
+
 ## Tests
 
 ```bash
+docker compose up -d test_db test_redis
 pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests take the database address, the Redis address and a test `JWT_SECRET` from `pytest.ini` and never touch the main database. Before the first test, a session fixture in `conftest.py` runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database runs without a volume and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. A new migration gets applied to it the same way.
+The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. A new migration gets applied to it the same way. The tests can be started from any directory.
+
+Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD` and `REDIS_PASSWORD` to be set there.
+
+The tests live in `tests/`, one file per resource (`test_auth.py`, `test_receipts.py`, `test_receipts_stats.py`, `test_receipts_parse.py`, `test_categories.py`) plus `test_config.py`, `test_logging.py`, `test_migrations.py` and `test_system.py`.
 
 What's covered:
 
@@ -351,15 +390,19 @@ What's covered:
 - input validation and error codes;
 - text parsing, with the model replaced by a fake so the tests never call OpenAI;
 - registration, sign-in, `/me`, token refresh, single use of a refresh token, expired and unknown refresh tokens, sign-out, a duplicate email in any letter case, email and password length right at the limit and one step past it;
+- that sign-in runs exactly one argon2 check whether the password is right, wrong or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
 - that the password hash never shows up in any response;
 - that every protected endpoint returns 401 without a token;
 - broken tokens: garbage instead of a token, a token with one character changed, a token signed with a different key, one without `sub` and one with a non-numeric `sub`, plus an expired token and malformed headers;
 - that a user can't see someone else's receipt by id, in the list or in the summary, and can't edit or delete it;
-- that a failed PATCH rolls back the whole edit, receipt fields included.
+- that a failed PATCH rolls back the whole edit, receipt fields included;
+- configuration: every problem is reported at once without printing secret values, the service refuses to start with an empty or short `JWT_SECRET`, and `.env.example` lists every variable of the spec and contains no secrets;
+- the email migration: lowercasing, stopping on accounts that differ only in letter case (nothing is changed, the message has ids but no emails), `downgrade`, and the database rejecting such duplicates;
+- logs: the `X-Request-ID` header (kept, replaced when invalid, present on 200, 401, 404, 422 and 500 responses), exactly one record per request with the path template, a 500 for an unhandled error in a sync and an async route with the details only in the log, the request id inside records written from an async route, and that passwords and tokens never reach the logs through the whole sign-in, refresh and sign-out flow; the formatter and the secret masking are tested on their own.
 
-Before each test the tables and the cache are cleared; the cache lives in a separate Redis database. Before each test a user is also created automatically and their token is added to requests. Tests that need no such user are marked `@pytest.mark.no_auth`. Test order and repeated runs don't affect the results.
+Before each test the tables and the cache are cleared. Before each test a user is also created automatically and their token is added to requests. Tests that need no such user are marked `@pytest.mark.no_auth`. Test order and repeated runs don't affect the results.
 
-CI runs ruff, mypy, the migrations and all tests on every push.
+CI runs on every push: a check that the lock files are up to date, then ruff, mypy, the migrations (up, down to the beginning and up again) and all tests. The `Security` workflow described above runs next to it.
 
 ## Plans
 
