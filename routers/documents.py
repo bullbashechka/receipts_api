@@ -20,12 +20,15 @@ from db import (
     lock_document,
     save_audit,
     save_document,
+    transition_status,
 )
 from deps import get_current_user_id, pool
 from documents import (
     STALE_VERSION_MESSAGE,
+    DocumentNotFoundError,
     PatchError,
     Status,
+    StatusConflictError,
     new_fields,
     new_line_record,
     parse_patch,
@@ -274,3 +277,46 @@ def remove_document(
             document_id=document_id,
             details=document.snapshot(),
         )
+
+
+@router.post(
+    "/documents/{document_id}/unconfirm",
+    responses={
+        404: {"description": "документ не найден"},
+        409: {"description": "действие недоступно в текущем статусе"},
+    },
+)
+def unconfirm_document(
+    document_id: int, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> DocumentOut:
+    with pool.connection() as conn:
+        try:
+            transition_status(
+                conn=conn,
+                document_id=document_id,
+                user_id=user_id,
+                to_status=Status.NEEDS_REVIEW,
+                from_statuses=[Status.VERIFIED],
+            )
+        except DocumentNotFoundError:
+            raise HTTPException(status_code=404, detail="документ не найден") from None
+        except StatusConflictError as e:
+            raise HTTPException(
+                status_code=409, detail=unavailable_in_status(e.status)
+            ) from None
+
+        bind_log_context(document_id=document_id)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="unconfirmed",
+            document_id=document_id,
+        )
+
+        document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if document is None:
+        raise RuntimeError("документ не найден сразу после изменения статуса")
+
+    return document

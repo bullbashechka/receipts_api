@@ -447,6 +447,37 @@ def registry_columns(doc_type: str, stored_fields: Mapping[str, Any]) -> dict[st
     raise ValueError(f"неизвестный тип документа: {doc_type}")
 
 
+# Допустимые переходы статусов (PRD §6.10) как пары (из, в). Событие, которое вызывает
+# переход, указано в комментарии; какое событие разрешено из каких статусов, решает
+# вызывающий код, а эта таблица не даёт описать переход, которого в PRD нет.
+TRANSITIONS: frozenset[tuple[Status, Status]] = frozenset(
+    {
+        (Status.UPLOADED, Status.PROCESSING),  # обработчик взял задание
+        (Status.PROCESSING, Status.NEEDS_REVIEW),  # конвейер завершился
+        (Status.PROCESSING, Status.FAILED),  # неустранимая ошибка или исчерпаны повторы
+        (Status.PROCESSING, Status.UPLOADED),  # задача возврата вернула в очередь
+        (Status.NEEDS_REVIEW, Status.PROCESSING),  # смена типа
+        (Status.NEEDS_REVIEW, Status.UPLOADED),  # «Распознать заново»
+        (Status.FAILED, Status.UPLOADED),  # «Распознать заново»
+        (Status.FAILED, Status.NEEDS_REVIEW),  # «Заполнить вручную»
+        (Status.NEEDS_REVIEW, Status.VERIFIED),  # «Подтвердить»
+        (Status.VERIFIED, Status.NEEDS_REVIEW),  # «Снять подтверждение»
+    }
+)
+
+
+class DocumentNotFoundError(LookupError):
+    """Документа нет или он чужой: снаружи это одно и то же (404)."""
+
+
+class StatusConflictError(Exception):
+    """Действие недоступно в текущем статусе документа (409)."""
+
+    def __init__(self, status: Status) -> None:
+        super().__init__(unavailable_in_status(status))
+        self.status = status
+
+
 STALE_VERSION_MESSAGE = "Документ изменён в другом окне, обновите страницу"
 
 

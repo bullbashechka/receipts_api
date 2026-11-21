@@ -1,4 +1,5 @@
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -9,9 +10,13 @@ from psycopg.types.json import Jsonb
 
 from documents import (
     LINE_COLUMNS,
+    TRANSITIONS,
     CurrentLine,
+    DocumentNotFoundError,
     LineRecord,
     PatchPlan,
+    Status,
+    StatusConflictError,
     expand_header,
     expand_line,
 )
@@ -826,3 +831,66 @@ def delete_document(conn: psycopg.Connection, document_id: int, user_id: int) ->
         )
 
         return cur.rowcount == 1
+
+
+def transition_status(
+    conn: psycopg.Connection,
+    document_id: int,
+    user_id: int,
+    to_status: Status,
+    from_statuses: Collection[Status],
+) -> None:
+    """Переводит документ в to_status, если он сейчас в одном из from_statuses.
+
+    Проверка и смена статуса это один условный UPDATE, поэтому из двух одновременных
+    действий (например, «Подтвердить» и «Распознать заново») проходит одно: второе ждёт
+    блокировки строки, видит уже новый статус и получает StatusConflictError.
+    Поднимает версию. Подтверждение запоминает время и пользователя, выход из него стирает.
+
+    DocumentNotFoundError: документа нет или он чужой. ValueError: переход не описан
+    в TRANSITIONS, это ошибка вызывающего кода, а не пользователя."""
+    for status in from_statuses:
+        if (status, to_status) not in TRANSITIONS:
+            raise ValueError(
+                f"переход {status.value} → {to_status.value} не предусмотрен"
+            )
+
+    confirming = to_status == Status.VERIFIED
+
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = %s, version = version + 1, updated_at = now(),
+                confirmed_at = CASE WHEN %s::boolean THEN now() END,
+                confirmed_by = CASE WHEN %s::boolean THEN %s::integer END
+            WHERE id = %s
+            AND user_id = %s
+            AND status = ANY(%s)
+            RETURNING id
+            """,
+            (
+                to_status.value,
+                confirming,
+                confirming,
+                user_id,
+                document_id,
+                user_id,
+                [status.value for status in from_statuses],
+            ),
+        )
+
+        if cur.fetchone() is not None:
+            return
+
+        cur.execute(
+            "SELECT status FROM documents WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        )
+
+        row = cur.fetchone()
+
+    if row is None:
+        raise DocumentNotFoundError(document_id)
+
+    raise StatusConflictError(Status(row["status"]))
