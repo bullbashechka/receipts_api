@@ -6,9 +6,10 @@ import sys
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
+from typing import Annotated
 
 import pytest
-import redis.exceptions
+from fastapi import Depends
 from fastapi.testclient import TestClient
 
 import deps
@@ -22,11 +23,8 @@ from logging_setup import (
     setup_logging,
     start_log_context,
 )
-from models import ItemIn, ReceiptIn
-from routers import receipts as receipts_router
 
 ACCESS_MESSAGE = "HTTP-запрос"
-LONG_ENOUGH_TEXT = "Магнум молоко 450 итог 650"
 
 
 class LogCapture:
@@ -170,14 +168,14 @@ def test_one_access_record_per_request_with_route_template(
     me = client.get("/me").json()
     logs.clear()
 
-    response = client.get("/receipts/987654")
+    response = client.get("/documents/987654")
 
     assert response.status_code == 404
     (record,) = logs.records()
     assert record["message"] == ACCESS_MESSAGE
     assert record["method"] == "GET"
     # Шаблон пути, а не настоящий адрес.
-    assert record["path"] == "/receipts/{receipt_id}"
+    assert record["path"] == "/documents/{document_id}"
     assert "987654" not in logs.text
     assert record["status"] == 404
     assert record["level"] == "INFO"
@@ -276,42 +274,37 @@ def test_app_keeps_serving_after_unhandled_exception(client: TestClient, boom_pa
 # ---------- Контекст доходит до записей внутри роутов ----------
 
 
-@pytest.mark.no_auth
-def test_request_id_reaches_logs_written_inside_async_route(
-    client: TestClient, logs: LogCapture, monkeypatch
-):
-    async def cache_is_down(text, categories):
-        raise redis.exceptions.ConnectionError("down")
+@pytest.fixture
+def async_route_path() -> Iterator[str]:
+    """Временный async-роут с авторизацией, который пишет в лог изнутри корутины."""
 
-    async def fake_parse(text: str, categories: dict[str, int]) -> ReceiptIn:
-        return ReceiptIn(
-            shop="Магнум",
-            total=Decimal(650),
-            items=[ItemIn(name="молоко", price=Decimal(650))],
+    async def route(user_id: Annotated[int, Depends(deps.get_current_user_id)]):
+        logging.getLogger("tests.async_route").warning(
+            "Сбой внешнего сервиса",
+            extra={"external_service": "redis", "error": "ConnectionError"},
         )
+        return {"ok": True}
 
-    monkeypatch.setattr(receipts_router, "get_cached_parse", cache_is_down)
-    monkeypatch.setattr(deps.llm_client, "parse_receipt_text", fake_parse)
-    auth = client.post(
-        "/auth/register", json={"email": "a@mail.com", "password": "password-1"}
-    )
-    assert auth.status_code == 201
-    token = client.post(
-        "/auth/login", json={"email": "a@mail.com", "password": "password-1"}
-    ).json()["access_token"]
+    path = "/__async_log__"
+    app.add_api_route(path, route, methods=["GET"])
+    added = app.router.routes[-1]
+    yield path
+    app.router.routes.remove(added)
+
+
+def test_request_id_reaches_logs_written_inside_async_route(
+    client: TestClient, logs: LogCapture, async_route_path: str
+):
     logs.clear()
 
-    response = client.post(
-        "/receipts/parse",
-        json={"text": LONG_ENOUGH_TEXT},
-        headers={"Authorization": f"Bearer {token}"},
-    )
+    response = client.get(async_route_path)
 
     assert response.status_code == 200
     warning = next(r for r in logs.records() if r["level"] == "WARNING")
     assert warning["external_service"] == "redis"
     assert warning["error"] == "ConnectionError"
     assert warning["request_id"] == response.headers["X-Request-ID"]
+    # user_id проставляет зависимость авторизации в потоке пула, а запись пишется в корутине.
     assert "user_id" in warning
 
 

@@ -287,12 +287,12 @@ def test_logout_with_bad_refresh(client: TestClient):
 
 
 @pytest.mark.no_auth
-def test_create_receipt_with_nonexistent_user(client: TestClient):
+def test_create_document_with_nonexistent_user(client: TestClient):
     token = create_access_token(999, 15)
 
     response = client.post(
-        "/receipts",
-        json={"items": [{"name": "test", "price": 100}]},
+        "/documents",
+        json={"type": "receipt"},
         headers={"Authorization": f"Bearer {token}"},
     )
 
@@ -370,21 +370,15 @@ def test_login_bad_data(client: TestClient, bad_payload):
 @pytest.mark.parametrize(
     "method, path, body",
     [
-        pytest.param("GET", "/receipts", None, id="list_receipts"),
-        pytest.param("GET", "/receipts/1", None, id="get_receipt"),
-        pytest.param("GET", "/receipts/stats", None, id="get_stats"),
-        pytest.param(
-            "POST",
-            "/receipts",
-            {"items": [{"name": "test", "price": 100}]},
-            id="create_receipt",
-        ),
-        pytest.param(
-            "POST", "/receipts/parse", {"text": "test 100 test 50"}, id="get_parse"
-        ),
+        pytest.param("GET", "/documents", None, id="list_documents"),
+        pytest.param("GET", "/documents/1", None, id="get_document"),
+        pytest.param("GET", "/documents/1/audit", None, id="get_audit"),
+        pytest.param("GET", "/documents/stats", None, id="get_stats"),
+        pytest.param("POST", "/documents", {"type": "receipt"}, id="create_document"),
         pytest.param("POST", "/categories", {"name": "test"}, id="create_category"),
-        pytest.param("DELETE", "/receipts/1", None, id="delete_receipt"),
-        pytest.param("PATCH", "/receipts/1", {}, id="patch_receipt"),
+        pytest.param("DELETE", "/documents/1", None, id="delete_document"),
+        pytest.param("PATCH", "/documents/1", {"version": 1}, id="patch_document"),
+        pytest.param("POST", "/documents/1/unconfirm", None, id="unconfirm_document"),
     ],
 )
 def test_no_token(client: TestClient, method, path, body):
