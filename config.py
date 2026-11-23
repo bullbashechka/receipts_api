@@ -21,6 +21,8 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 DEFAULT_TIMEZONE = "Asia/Almaty"
 
+DEFAULT_CONFIDENCE_THRESHOLD = "0.8"
+
 # Допустимые схемы адресов подключения.
 _URL_SCHEMES: dict[str, tuple[str, ...]] = {
     "DATABASE_URL": ("postgresql", "postgres"),
@@ -84,6 +86,16 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
     if log_level not in LOG_LEVELS:
         errors.append(f"LOG_LEVEL должен быть одним из: {', '.join(LOG_LEVELS)}")
 
+    threshold = env.get("CONFIDENCE_THRESHOLD", DEFAULT_CONFIDENCE_THRESHOLD).strip()
+    try:
+        threshold_ok = 0 < float(threshold) <= 1
+    except ValueError:
+        threshold_ok = False
+    if not threshold_ok:
+        errors.append(
+            "CONFIDENCE_THRESHOLD должен быть числом больше 0 и не больше 1, например 0.8"
+        )
+
     timezone = env.get("APP_TIMEZONE", DEFAULT_TIMEZONE).strip()
     try:
         ZoneInfo(timezone)
@@ -123,6 +135,12 @@ LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
 # Часовой пояс дат документов: дата и время без пояса понимаются в нём.
 APP_TIMEZONE = os.environ.get("APP_TIMEZONE", DEFAULT_TIMEZONE).strip()
 APP_TZ = ZoneInfo(APP_TIMEZONE)
+
+# Поле с уверенностью ниже порога считается сомнительным и входит в число замечаний
+# документа (PRD §6.9).
+CONFIDENCE_THRESHOLD = float(
+    os.environ.get("CONFIDENCE_THRESHOLD", DEFAULT_CONFIDENCE_THRESHOLD)
+)
 
 ACCESS_TOKEN_LIFETIME = 15  # in minutes
 

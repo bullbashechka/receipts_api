@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -28,6 +30,15 @@ def test_start_with_short_jwt_secret_fails_and_does_not_print_it():
     assert result.returncode != 0
     assert "слишком короткий" in result.stderr
     assert secret not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "1.5", "-0.2", "nan"])
+def test_start_with_bad_confidence_threshold_fails(value):
+    result = import_config(CONFIDENCE_THRESHOLD=value)
+
+    assert result.returncode != 0
+    assert "CONFIDENCE_THRESHOLD" in result.stderr
     assert "Traceback" not in result.stderr
 
 
