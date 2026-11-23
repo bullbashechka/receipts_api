@@ -255,6 +255,18 @@ def test_register_same_mail(client: TestClient, payload):
             "POST", "/documents/1/confirm", {"version": 1}, id="confirm_document"
         ),
         pytest.param("POST", "/documents/upload", None, id="upload_documents"),
+        pytest.param(
+            "POST",
+            "/documents/1/type",
+            {"version": 1, "type": "receipt"},
+            id="choose_document_type",
+        ),
+        pytest.param(
+            "POST", "/documents/1/reprocess", {"version": 1}, id="reprocess_document"
+        ),
+        pytest.param(
+            "POST", "/documents/1/manual", {"version": 1}, id="fill_document_manually"
+        ),
         pytest.param("GET", "/documents/1/file", None, id="download_file"),
         pytest.param(
             "GET", "/documents/1/pages/1/image", None, id="download_page_image"

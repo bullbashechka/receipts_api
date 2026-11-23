@@ -122,6 +122,22 @@ class Z2DocumentIn(_DocumentIn):
     lines: list[Z2Line] = Field(default_factory=list, max_length=500)
 
 
+class ActionIn(BaseModel):
+    """Тело действий над документом без параметров: «Распознать заново», «Заполнить
+    вручную». version защищает от действия по устаревшей карточке."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+
+
+class TypeIn(ActionIn):
+    """Тело POST /documents/{id}/type. «Не удалось определить» выбрать нельзя: тип нужен,
+    чтобы появились поля."""
+
+    type: Literal["receipt", "z2"]
+
+
 class ConfirmIn(BaseModel):
     """Тело POST /documents/{id}/confirm. acknowledged_warnings это коды замечаний, которые
     пользователь видел в диалоге и принял (отклонение от PRD §6.12, где был флаг)."""
@@ -274,6 +290,9 @@ class DocumentState(BaseModel):
     """Документ под блокировкой: то, что нужно знать до правки."""
 
     type: str
+    type_source: str
+    source: str
+    file_format: str | None
     status: Status
     version: int
     fields: dict[str, Any]

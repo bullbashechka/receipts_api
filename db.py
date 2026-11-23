@@ -749,7 +749,7 @@ def lock_document(
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
-            SELECT type, status, version, fields
+            SELECT type, type_source, source, file_format, status, version, fields
             FROM documents
             WHERE id = %s
             AND user_id = %s
@@ -1018,6 +1018,81 @@ def touch_documents(conn: psycopg.Connection, leases: list[str]) -> None:
             "UPDATE documents SET heartbeat_at = now() "
             "WHERE processing_lease = ANY(%s::uuid[])",
             (leases,),
+        )
+
+
+# Документ без полей: так он выглядит после смены типа и перед повторным распознаванием.
+_CLEARED = """
+    fields = '{}'::jsonb, doc_number = NULL, doc_date = NULL, issued_at = NULL,
+    counterparty_name = NULL, counterparty_bin = NULL, fiscal_sign = NULL,
+    total = NULL, vat_total = NULL, warnings_count = 0, last_error = NULL,
+    confirmed_at = NULL, confirmed_by = NULL, version = version + 1, updated_at = now()
+"""
+
+
+def _clear_content(
+    cur: psycopg.Cursor[Any], document_id: int, with_pages: bool = False
+) -> None:
+    cur.execute("DELETE FROM document_lines WHERE document_id = %s", (document_id,))
+    cur.execute("DELETE FROM document_checks WHERE document_id = %s", (document_id,))
+    if with_pages:
+        cur.execute("DELETE FROM document_pages WHERE document_id = %s", (document_id,))
+
+
+def change_type(conn: psycopg.Connection, document_id: int, new_type: str) -> None:
+    """Тип выбран человеком: поля, строки и проверки прежнего типа заменяются пустыми
+    (PRD §6.6), документ становится «требует проверки». Вызывается под lock_document."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE documents
+            SET type = %s, type_source = 'user', status = 'needs_review', {_CLEARED}
+            WHERE id = %s
+            """,
+            (new_type, document_id),
+        )
+        _clear_content(cur, document_id)
+
+
+def restart_recognition(conn: psycopg.Connection, document_id: int) -> int:
+    """«Распознать заново» (PRD §6.10): извлечённые поля и правки удаляются, номер прогона
+    растёт, документ снова «загружен». Тип, который выбрал человек, остаётся, определённый
+    системой сбрасывается. Возвращает номер нового прогона. Вызывается под lock_document."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            UPDATE documents
+            SET status = 'uploaded',
+                type = CASE WHEN type_source = 'user' THEN type ELSE 'unknown' END,
+                run_number = run_number + 1, attempts = 0, queued_at = now(),
+                processing_lease = NULL, heartbeat_at = NULL,
+                processing_started_at = NULL, processed_at = NULL, {_CLEARED}
+            WHERE id = %s
+            RETURNING run_number
+            """,
+            (document_id,),
+        )
+        row = cur.fetchone()
+        _clear_content(cur, document_id, with_pages=True)
+
+    if row is None:
+        raise RuntimeError("документ исчез под блокировкой")
+
+    return int(row[0])
+
+
+def reopen_failed(conn: psycopg.Connection, document_id: int) -> None:
+    """«Заполнить вручную»: документ в «ошибке обработки» становится «требует проверки» с
+    пустыми полями, причина ошибки снимается. Вызывается под lock_document."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'needs_review', last_error = NULL, processing_lease = NULL,
+                version = version + 1, updated_at = now()
+            WHERE id = %s
+            """,
+            (document_id,),
         )
 
 

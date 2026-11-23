@@ -18,6 +18,7 @@ from pydantic import AwareDatetime
 from db import (
     RegistryFilter,
     apply_patch,
+    change_type,
     delete_document,
     fetch_audit,
     fetch_document,
@@ -25,11 +26,13 @@ from db import (
     fetch_documents,
     fetch_line_states,
     lock_document,
+    reopen_failed,
+    restart_recognition,
     save_audit,
     save_document,
     transition_status,
 )
-from deps import get_current_user_id, pool, storage
+from deps import get_current_user_id, job_queue, pool, storage
 from documents import (
     HEADER_MODELS,
     STALE_VERSION_MESSAGE,
@@ -46,13 +49,16 @@ from documents import (
 )
 from logging_setup import bind_log_context
 from models import (
+    ActionIn,
     AuditEntryOut,
     ConfirmIn,
     DocumentIn,
     DocumentListOut,
     DocumentOut,
     DocumentPatch,
+    DocumentState,
     Stat,
+    TypeIn,
 )
 from review import (
     MissingFieldsError,
@@ -540,3 +546,157 @@ def unconfirm_document(
         raise RuntimeError("документ не найден сразу после изменения статуса")
 
     return document
+
+
+NO_SOURCE_FILE = "Нет исходного файла для распознавания"
+
+
+def _lock_for_action(
+    conn: psycopg.Connection, document_id: int, user_id: int, version: int
+) -> DocumentState:
+    """Документ под блокировкой для действия по статусу: 404, если его нет или он чужой,
+    и 409, если карточка устарела."""
+    state = lock_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if state is None:
+        raise HTTPException(status_code=404, detail="документ не найден")
+
+    bind_log_context(document_id=document_id)
+
+    if version != state.version:
+        raise HTTPException(status_code=409, detail=STALE_VERSION_MESSAGE)
+
+    return state
+
+
+def _refuse_status(state: DocumentState) -> HTTPException:
+    return HTTPException(status_code=409, detail=unavailable_in_status(state.status))
+
+
+def _reread(conn: psycopg.Connection, document_id: int, user_id: int) -> DocumentOut:
+    document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if document is None:
+        raise RuntimeError("документ не найден сразу после изменения")
+
+    return document
+
+
+_ACTION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    404: {"description": "документ не найден"},
+    409: {"description": "карточка устарела или действие недоступно в этом статусе"},
+}
+
+
+@router.post("/documents/{document_id}/type", responses=_ACTION_RESPONSES)
+def choose_document_type(
+    document_id: int,
+    body: TypeIn,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    """Тип документа выбирает человек (PRD §6.6). Ранее извлечённые и исправленные значения
+    заменяются пустыми полями нового типа. Распознанного текста на этом этапе нет, поэтому
+    поля заполняет пользователь; когда появится OCR, они будут извлекаться заново."""
+    with pool.connection() as conn:
+        state = _lock_for_action(conn, document_id, user_id, body.version)
+
+        if state.status not in (Status.NEEDS_REVIEW, Status.FAILED):
+            raise _refuse_status(state)
+
+        if state.status == Status.NEEDS_REVIEW and state.type == body.type:
+            return _reread(conn, document_id, user_id)
+
+        change_type(conn=conn, document_id=document_id, new_type=body.type)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="type_changed",
+            document_id=document_id,
+            field_path="type",
+            old_value=state.type,
+            new_value=body.type,
+            details={"previous_status": state.status.value},
+        )
+
+        recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+        # Документ потерял поля: копии, которые на него ссылались, надо перепроверить.
+        recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
+
+        return _reread(conn, document_id, user_id)
+
+
+@router.post("/documents/{document_id}/reprocess", responses=_ACTION_RESPONSES)
+def reprocess_document(
+    document_id: int,
+    body: ActionIn,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    """«Распознать заново» (PRD §6.10): поля и правки удаляются, документ снова уходит в
+    очередь. Тип, который выбрал человек, сохраняется."""
+    with pool.connection() as conn:
+        state = _lock_for_action(conn, document_id, user_id, body.version)
+
+        if state.file_format is None:
+            raise HTTPException(status_code=409, detail=NO_SOURCE_FILE)
+
+        if state.status not in (Status.NEEDS_REVIEW, Status.FAILED):
+            raise _refuse_status(state)
+
+        run_number = restart_recognition(conn=conn, document_id=document_id)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="reprocessed",
+            document_id=document_id,
+            details={
+                "run_number": run_number,
+                "previous_status": state.status.value,
+                "type_kept": state.type_source == "user",
+            },
+        )
+
+        recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
+
+        document = _reread(conn, document_id, user_id)
+
+    # После коммита. Сначала убираются страницы прошлого прогона, потом задание: иначе
+    # быстрый worker успел бы записать новые страницы, и мы стёрли бы их.
+    try:
+        storage.delete_prefix(f"{document_prefix(user_id, document_id)}pages/")
+    except (StorageUnavailableError, ClientError):
+        logger.warning(
+            "страницы прошлого прогона не удалены", extra={"stage": "reprocess"}
+        )
+
+    # Redis недоступен: документ «загружен», его поставит в очередь задача возврата.
+    job_queue.enqueue(document_id)
+
+    return document
+
+
+@router.post("/documents/{document_id}/manual", responses=_ACTION_RESPONSES)
+def fill_document_manually(
+    document_id: int,
+    body: ActionIn,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    """«Заполнить вручную» (PRD §6.10): документ в «ошибке обработки» открывается для
+    ввода с пустыми полями. Тип пользователь выбирает отдельно."""
+    with pool.connection() as conn:
+        state = _lock_for_action(conn, document_id, user_id, body.version)
+
+        if state.status != Status.FAILED:
+            raise _refuse_status(state)
+
+        reopen_failed(conn=conn, document_id=document_id)
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="filled_manually",
+            document_id=document_id,
+        )
+
+        return _reread(conn, document_id, user_id)

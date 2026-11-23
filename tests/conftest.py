@@ -1,3 +1,4 @@
+import itertools
 import os
 import secrets
 from collections.abc import Callable, Iterator
@@ -211,6 +212,42 @@ def storage_down(monkeypatch) -> list[str]:
     monkeypatch.setattr(storage, "put", fail)
     monkeypatch.setattr(storage, "get", fail)
     return attempts
+
+
+@pytest.fixture
+def upload_document(client: TestClient) -> Callable[..., int]:
+    """Загружает файл через веб (по умолчанию разный JPEG каждый раз) и возвращает id."""
+    from make_files import jpeg
+
+    counter = itertools.count()
+
+    def _upload(name: str = "check.jpg", content: bytes | None = None) -> int:
+        body = content if content is not None else jpeg(64 + next(counter), 48)
+        response = client.post(
+            "/documents/upload",
+            files=[("files", (name, body, "application/octet-stream"))],
+        )
+        assert response.status_code == 202
+        assert response.json()[0]["result"] == "created", response.json()
+        return response.json()[0]["document_id"]
+
+    return _upload
+
+
+@pytest.fixture
+def process_jobs() -> Callable[[], int]:
+    """Обрабатывает всё, что лежит в очереди, как worker. Возвращает число заданий."""
+    import worker
+
+    def _run() -> int:
+        handled = 0
+        while batch := job_queue.read("test-worker", count=10):
+            for job in batch:
+                worker.handle_job(job)
+                handled += 1
+        return handled
+
+    return _run
 
 
 @pytest.fixture
