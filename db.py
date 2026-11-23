@@ -906,6 +906,122 @@ def save_derived(
 
 
 @dataclass(frozen=True)
+class ClaimedDocument:
+    """Документ, который worker взял в работу. lease это метка захвата: результат
+    записывается только с ней."""
+
+    id: int
+    user_id: int
+    type: str
+    type_source: str
+    source: str
+    file_format: str | None
+    attempts: int
+    lease: str
+
+
+def claim_document(
+    conn: psycopg.Connection, document_id: int
+) -> ClaimedDocument | None:
+    """Условный переход «загружен» → «распознаётся» (PRD §7.1). None, если документа нет
+    или он уже в работе или обработан: сообщение тогда подтверждают без действий.
+
+    attempts считает захваты: документ, который раз за разом убивает обработчик, не должен
+    возвращаться в очередь бесконечно."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'processing', processing_lease = gen_random_uuid(),
+                heartbeat_at = now(), processing_started_at = now(),
+                attempts = attempts + 1, version = version + 1, updated_at = now(),
+                confirmed_at = NULL, confirmed_by = NULL
+            WHERE id = %s AND status = 'uploaded'
+            RETURNING id, user_id, type, type_source, source, file_format, attempts,
+                      processing_lease::text AS lease
+            """,
+            (document_id,),
+        )
+        row = cur.fetchone()
+
+    return None if row is None else ClaimedDocument(**row)
+
+
+def release_for_retry(
+    conn: psycopg.Connection, document_id: int, lease: str, delay_seconds: float
+) -> bool:
+    """Возвращает документ в «загружен» с задержкой: задача возврата не тронет его, пока она
+    не пройдёт. False, если документ уже не за этим обработчиком."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'uploaded', processing_lease = NULL, heartbeat_at = NULL,
+                queued_at = now() + make_interval(secs => %s),
+                version = version + 1, updated_at = now()
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            """,
+            (delay_seconds, document_id, lease),
+        )
+        return cur.rowcount == 1
+
+
+def finish_processing(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    failure: str | None,
+    pages: list[tuple[int, str]],
+) -> bool:
+    """Записывает итог обработки: «требует проверки» со страницами или «ошибка обработки»
+    с причиной. Работает только с меткой захвата: если документ удалили или забрал другой
+    обработчик, ничего не пишется и возвращается False."""
+    status = "failed" if failure else "needs_review"
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = %s, last_error = %s, processing_lease = NULL, heartbeat_at = NULL,
+                processed_at = now(), version = version + 1, updated_at = now(),
+                page_count = CASE WHEN %s::int > 0 THEN %s::int ELSE page_count END
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            """,
+            (status, failure, len(pages), len(pages), document_id, lease),
+        )
+
+        if cur.rowcount != 1:
+            return False
+
+        cur.execute(
+            "DELETE FROM document_pages WHERE document_id = %s AND page_number > %s",
+            (document_id, len(pages)),
+        )
+        cur.executemany(
+            """
+            INSERT INTO document_pages (document_id, page_number, original_key)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (document_id, page_number)
+            DO UPDATE SET original_key = EXCLUDED.original_key
+            """,
+            [(document_id, number, key) for number, key in pages],
+        )
+
+    return True
+
+
+def touch_documents(conn: psycopg.Connection, leases: list[str]) -> None:
+    """Отметка активности: документы в работе не считаются зависшими (PRD §7.1)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE documents SET heartbeat_at = now() "
+            "WHERE processing_lease = ANY(%s::uuid[])",
+            (leases,),
+        )
+
+
+@dataclass(frozen=True)
 class DocumentFile:
     """Что известно об исходном файле документа. У документов ручного ввода file_format пуст."""
 

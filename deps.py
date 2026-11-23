@@ -10,6 +10,8 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import ExpiredSignatureError, InvalidTokenError
 from psycopg_pool import ConnectionPool
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from config import (
     API_KEY,
@@ -42,13 +44,17 @@ pool = ConnectionPool(DATABASE_URL, open=False)
 llm_client = LLMClient(API_KEY, OPENAI_SERVICE_TIMEOUT)
 
 # Очередь распознавания. Таймауты короткие: недоступный Redis не должен подвешивать загрузку
-# файла, а постановка в очередь при сбое просто возвращает False (PRD §6.1).
+# файла, а постановка в очередь при сбое просто возвращает False (PRD §6.1). Оборванное
+# соединение из пула (Redis перезапустили, сеть моргнула) переустанавливается один раз
+# сразу, без пауз.
 job_queue = JobQueue(
     redis.Redis.from_url(
         REDIS_URL,
         decode_responses=True,
         socket_connect_timeout=2,
         socket_timeout=5,
+        retry=Retry(NoBackoff(), 1),
+        retry_on_error=[redis.ConnectionError],
     )
 )
 
