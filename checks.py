@@ -9,11 +9,11 @@
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from amounts import bin_is_valid, format_date, format_money
+from amounts import bin_is_valid, format_date, format_datetime, format_money
 from config import APP_TZ
 from documents import (
     CODE_TO_COLUMN,
@@ -197,6 +197,9 @@ class CheckContext:
     vat_rates: Sequence[VatRateOut]
     today: date
     duplicate_ids: Sequence[int] = ()
+    # Что распознавание узнало о документе: данные QR, чек возврата, несколько документов.
+    # У документов ручного ввода его нет.
+    recognition: Mapping[str, Any] | None = None
 
     def rate(self, code: str) -> VatRateOut | None:
         return next((rate for rate in self.vat_rates if rate.code == code), None)
@@ -575,9 +578,105 @@ def check_words_match(snapshot: Snapshot, context: CheckContext) -> CheckResult:
     return _passed(code)
 
 
+_QR_FIELDS = ("fiscal_sign", "rnm", "total", "issued_at")
+
+
+def _qr_differences(
+    snapshot: Snapshot, data: Mapping[str, Any]
+) -> list[tuple[str, str]]:
+    """Поля, значение которых расходится с QR: пары (код, значение из QR для показа)."""
+    differences = []
+
+    for code in _QR_FIELDS:
+        wanted = data.get(code)
+        have = snapshot.header.get(code)
+        if wanted is None or have is None:
+            continue
+
+        if code in ("fiscal_sign", "rnm"):
+            same = _same_digits(str(have), str(wanted))
+            shown = str(wanted)
+        elif code == "total":
+            same = abs(have - Decimal(wanted)) <= MONEY_TOLERANCE
+            shown = format_money(Decimal(wanted))
+        else:
+            expected = datetime.fromisoformat(wanted)
+            same = _minute(have) == _minute(expected)
+            shown = format_datetime(expected)
+
+        if not same:
+            differences.append((code, shown))
+
+    return differences
+
+
+def _same_digits(a: str, b: str) -> bool:
+    return a.replace(" ", "").lstrip("0") == b.replace(" ", "").lstrip("0")
+
+
+def _minute(moment: datetime) -> datetime:
+    return moment.astimezone(APP_TZ).replace(second=0, microsecond=0)
+
+
 def check_qr_match(snapshot: Snapshot, context: CheckContext) -> CheckResult:
-    # QR-коды читает конвейер распознавания (этап 4), у документов ручного ввода их нет.
-    return _skipped("QR_MATCH", "Сверка с QR-кодом недоступна")
+    """Данные QR-кода оператора фискальных данных против полей чека (PRD §6.8). Значение из
+    QR при распознавании заменяет прочитанное с фото, поэтому проверка не проходит, только
+    если человек потом вписал другое."""
+    code = "QR_MATCH"
+    qr = (context.recognition or {}).get("qr")
+
+    if qr is None:
+        return _skipped(code, "Сверка с QR-кодом недоступна")
+
+    status = qr.get("status")
+    if status == "unreadable":
+        return _skipped(code, "QR-код найден, но не прочитан")
+    if status == "multiple":
+        return _skipped(code, "Найдено несколько QR-кодов чека, сверка невозможна")
+    if status != "read":
+        return _skipped(code, "QR-код не найден")
+
+    labels = HEADER_LABELS["receipt"]
+    differences = _qr_differences(snapshot, qr.get("data", {}))
+    if differences:
+        problems = [
+            f"{labels[field]}: в QR-коде {shown}" for field, shown in differences
+        ]
+        return _failed(
+            code,
+            ["Значение расходится с QR-кодом. " + "; ".join(problems)],
+            [f"fields.{field}" for field, _ in differences],
+            {"qr": qr.get("data", {})},
+        )
+
+    replaced = [labels[field] for field in qr.get("replaced", {}) if field in labels]
+    if replaced:
+        return CheckResult(
+            code, PASSED, "Значения заменены данными QR: " + ", ".join(replaced)
+        )
+    return _passed(code)
+
+
+def check_return_receipt(snapshot: Snapshot, context: CheckContext) -> CheckResult:
+    """Чек возврата: его сумма попадёт в расходы, и человек должен это принять."""
+    code = "RETURN_RECEIPT"
+    if (context.recognition or {}).get("is_return"):
+        return _failed(
+            code, ["Это чек возврата, его сумма будет учтена как расход"], []
+        )
+    return _passed(code)
+
+
+def check_multiple_documents(snapshot: Snapshot, context: CheckContext) -> CheckResult:
+    """На страницах похоже несколько документов: поля могли смешаться."""
+    code = "MULTIPLE_DOCUMENTS"
+    if (context.recognition or {}).get("multiple_documents"):
+        return _failed(
+            code,
+            ["Похоже, в файле несколько документов, загрузите их по отдельности"],
+            [],
+        )
+    return _passed(code)
 
 
 def _can_look_for_duplicates(snapshot: Snapshot) -> bool:
@@ -630,8 +729,21 @@ _COMMON: list[Check] = [
 ]
 
 CHECKS: dict[str, list[Check]] = {
-    "receipt": [*_COMMON, check_qr_match, check_date_range, check_duplicate],
-    "z2": [*_COMMON, check_words_match, check_date_range, check_duplicate],
+    "receipt": [
+        *_COMMON,
+        check_qr_match,
+        check_date_range,
+        check_duplicate,
+        check_return_receipt,
+        check_multiple_documents,
+    ],
+    "z2": [
+        *_COMMON,
+        check_words_match,
+        check_date_range,
+        check_duplicate,
+        check_multiple_documents,
+    ],
 }
 
 
@@ -650,10 +762,12 @@ def count_doubtful(
         and item.get("confidence") is not None
         and item["confidence"] < threshold
     )
+    # Категория это мнение модели, а не прочитанное значение: сомнение в ней видно в
+    # карточке, но замечанием не считается и подтверждению не мешает.
     doubtful += sum(
         1
         for line in lines
-        for confidence in line.confidence.values()
-        if confidence is not None and confidence < threshold
+        for code, confidence in line.confidence.items()
+        if code != "category_id" and confidence is not None and confidence < threshold
     )
     return doubtful

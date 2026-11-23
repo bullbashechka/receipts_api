@@ -123,7 +123,7 @@ def _time_after(text: str, end: int) -> tuple[int, int, int] | None:
     return (hour, minute, second) if hour < 24 and minute < 60 and second < 60 else None
 
 
-def _moment(text: str) -> str | None:
+def moment_of(text: str) -> str | None:
     dates = _dates(text)
     if not dates:
         return None
@@ -188,7 +188,7 @@ def parse(doc_type: str, text: str) -> Extraction:
     if doc_type == "receipt":
         found = {
             "total": _total(text),
-            "issued_at": _moment(text),
+            "issued_at": moment_of(text),
             "seller_bin": _bin(text),
             "receipt_number": _receipt_number(text),
         }

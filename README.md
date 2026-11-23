@@ -2,13 +2,13 @@
 
 # Receipts API
 
-A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Every document goes through automatic checks (arithmetic, VAT, BIN, duplicates), a person confirms it, and verified documents can be searched in a registry and exported to Excel. You can also upload photos, scans and PDFs of documents: they are stored, queued and picked up by a background worker (see "Uploading files" in the examples). Reading the fields from the picture is coming in the next stage (see Plans): the service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`.
+A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Every document goes through automatic checks (arithmetic, VAT, BIN, duplicates), a person confirms it, and verified documents can be searched in a registry and exported to Excel. You can also upload photos, scans and PDFs of documents: they are stored, queued and picked up by a background worker (see "Uploading files" in the examples). A worker also reads the pictures: it straightens the photo, reads the text (the luna6 model, with Tesseract as the fallback), finds the type of the document, reads the QR code, extracts the fields with a language model (with a rule-based fallback) and gives every value a confidence (see "Recognition"). The service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`; the web interface and the Telegram bot are still to come (see Plans).
 
 Every user sees only their own documents. You sign in with email and password, and after that requests carry a JWT.
 
 ## Stack
 
-Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), Docker, pytest, pip-tools (dependency lock files).
+Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), OpenCV and numpy (preprocessing, QR codes), Tesseract (fallback OCR), luna6 and OpenAI over httpx (recognition), Docker, pytest, pip-tools (dependency lock files).
 
 ## Running it
 
@@ -26,7 +26,7 @@ Fill in the empty secrets in `.env`. Generate each one with `openssl rand -hex 3
 
 The passwords are inserted into connection addresses, so use letters and digits (the hex string from the command above is fine). If you pick a password by hand, encode special characters in it (`@` becomes `%40`). At startup the service checks the addresses and names the problem if one doesn't parse.
 
-`APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. `OPENAI_API_KEY` isn't used at this stage: parsing receipt text was removed, and recognition comes later.
+`APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. Recognition uses two outside services, both optional: `OPENAI_API_KEY` (and `OPENAI_BASE_URL`, `LLM_MODEL`) for the language model that extracts the fields, and `LUNA6_API_URL`, `LUNA6_API_KEY`, `LUNA6_MODEL` for the main OCR model. Without the OpenAI key the fields are extracted by rules ("fallback parse"), without luna6 settings the text is read by Tesseract ("fallback OCR"): the service works either way. **The pictures of the pages go to luna6 and the recognised text goes to OpenAI.** A Z-2 contains personal data (names of the people who sign it, a sole proprietor's IIN), and sending such data abroad is regulated by law, so settle that before you use real documents; the service doesn't hide anything from the outside services. `OCR_BUDGET_SECONDS` and `PARSE_BUDGET_SECONDS` (45 each) limit how long one document may wait for luna6 and for the model before the fallback takes over; `TESSERACT_LANGS` and `TESSERACT_CMD` configure the fallback OCR.
 
 Uploaded files go to MinIO. Set `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in `.env` (any values, the password at least 8 characters). Compose gives the app the same pair, and for a run without Docker put the same values into `S3_ACCESS_KEY` and `S3_SECRET_KEY`. The bucket (`S3_BUCKET`) is created on the first start. `WORKER_CONCURRENCY` (2 by default) is how many documents one worker processes at the same time.
 
@@ -55,6 +55,8 @@ python worker.py
 ```
 
 In this mode the app takes the addresses from `.env`. Without `python worker.py` uploaded documents stay in the status "uploaded".
+
+The worker needs [Tesseract](https://github.com/tesseract-ocr/tesseract) with the language packs `rus`, `kaz`, `eng` and the orientation data `osd` (`apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-kaz tesseract-ocr-eng tesseract-ocr-osd`; the Docker image has them). On Windows install the build from UB Mannheim and add the `kaz` file to its `tessdata` folder; the program is found in `%LOCALAPPDATA%\Programs\Tesseract-OCR` or `Program Files`, or set `TESSERACT_CMD`. To try the recognition on one file without a database, run `python scripts/recognize_file.py photo.jpg` (add `--no-llm` or `--no-luna6` to skip the outside services).
 
 ## Authentication
 
@@ -140,11 +142,13 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | DELETE | /documents/{id} | Delete one of your documents, returns 204 with no body | yes |
 | POST | /documents/{id}/confirm | Confirm a document and accept its warnings | yes |
 | POST | /documents/{id}/unconfirm | Return a verified document to review | yes |
-| POST | /documents/{id}/type | Choose the type (`receipt` or `z2`) of a document that needs review or failed | yes |
-| POST | /documents/{id}/reprocess | Recognise again: clears the fields and queues the document | yes |
+| POST | /documents/{id}/type | Choose the type (`receipt` or `z2`) of a document that needs review or failed; if its text is known, the fields are extracted again from it without new OCR | yes |
+| POST | /documents/{id}/reprocess | Recognise again: queues the document, keeps what you corrected and extracts the rest anew | yes |
+| POST | /documents/reprocess-degraded | Recognise again all your documents that were read by the fallback OCR or parsed by rules | yes |
 | POST | /documents/{id}/manual | Open a document whose processing failed for manual entry | yes |
 | GET | /documents/{id}/file | Download the original file | yes |
 | GET | /documents/{id}/pages/{n}/image | A page as PNG, `variant=original` or `processed` | yes |
+| GET | /documents/{id}/ocr-text | The recognised text, page by page | yes |
 | GET | /documents/{id}/export.xlsx | Download a verified document as Excel | yes |
 | GET | /exports/registry.xlsx | Download the registry of verified documents as Excel | yes |
 | GET | /documents/{id}/audit | Who changed what in a document, and when | yes |
@@ -442,14 +446,31 @@ curl -X POST http://127.0.0.1:8000/documents/upload \
 
 What you can do with such a document. `POST /documents/{id}/type` with `{"version": 3, "type": "receipt"}` chooses the type; anything already filled in under the old type is replaced by empty fields. `POST /documents/{id}/reprocess` with `{"version": 3}` clears the fields and sends the document through the worker again; a type you chose stays, a type the system chose is forgotten. `POST /documents/{id}/manual` with `{"version": 3}` opens a document whose processing failed for manual entry. Each of them answers 409 for an old `version` or a wrong status. The original is at `GET /documents/{id}/file`, a page at `GET /documents/{id}/pages/1/image?variant=original`. A document entered by hand has no file, so `reprocess`, `file` and the images answer 409 or 404 for it.
 
+## Recognition
+
+A worker takes each uploaded document through these stages and saves the result of every one, so after a crash it continues with the first unfinished stage and doesn't call luna6 or the model again for the finished ones:
+
+1. **Preprocessing** of every page: the photo is turned upright (Tesseract finds the orientation), cropped to the sheet if the sheet takes at least a fifth of the frame, straightened, converted to grey with CLAHE. A page that is too small or blurry or dark gets a warning ("Low resolution…", "The photo is blurry, retake it if you can"), but the document is read anyway.
+2. **OCR**: luna6 reads the page (up to three pages at once, three attempts with 1 and 2 second pauses). Any failure sends the page to Tesseract, the fallback; the document is marked with `ocr_engine` `luna6`, `tesseract` or `mixed`. luna6 puts handwritten fragments between ⟦ ⟧ marks. If there is no text at all, the document gets the status "processing error" with the reason "No text found in the image".
+3. **QR code**: the pages are searched for the QR code of a fiscal data operator. The link is only parsed and never opened. Promotional QR codes (payment, loyalty) are ignored.
+4. **Type**: by marks in the text (RNM, FP, KKM / "Z-2", "отпуск разрешил"…), otherwise by the model, otherwise by the number of marks. A type you chose is never detected again.
+5. **Fields**: the model returns every field with its own confidence under a strict JSON schema (an answer off the schema is repeated once, two in a row switch to the fallback parse). The text is passed as data, with the instruction to ignore anything it says. If the model is down, rules extract the total, date, BIN/IIN and number with confidence 0.5 and no lines. Answers are cached for 24 hours.
+6. **Confidence** is the lowest of: the model's own estimate, 0.7 on a Tesseract page, 0.6 if the value isn't in the text or only in handwriting, and 0.4 if the field takes part in a failed check. The value from the QR code beats the one read from the photo (confidence 1.0, source `qr`; the photo's value stays in `qr.replaced`).
+7. **Checks** run as for any document, with three added ones: `QR_MATCH` (the receipt against its QR code), `RETURN_RECEIPT` (a return receipt would be counted as spending) and `MULTIPLE_DOCUMENTS` (the file seems to hold more than one document).
+
+The slow-service budget: 45 seconds to read the text and 45 to detect the type and parse; when it is spent the fallback starts at once, so a document never waits for minutes for a sluggish service.
+
+"Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends all the documents that were read in a fallback mode through the main pipeline again.
+
 ## Data schema
 
-Nine tables:
+Ten tables:
 
 - `users`: email (unique regardless of letter case), password hash, registration time;
-- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, `web`, later `telegram`), a version for edits, the uploaded file (name, format, SHA-256, number of pages), the number of the recognition run, who chose the type (`type_source`) and the reason of a processing error, all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
+- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, `web`, later `telegram`), a version for edits, the uploaded file (name, format, SHA-256, number of pages), the number of the recognition run, who chose the type (`type_source`) and the reason of a processing error, the OCR engine and the parse mode, what recognition found besides the fields (QR data, flags), all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
 - `document_lines`: the lines of both types in one table, with the confidence and source of every value;
-- `document_pages`: one row per page of an uploaded file with the storage key of its image; written by the worker;
+- `document_pages`: one row per page of an uploaded file: the keys of the original and the processed image, the recognised text, the OCR engine and the quality warnings; written by the worker;
+- `document_stage_results`: the result of each recognition stage (QR code, type, extracted fields, and what to keep on recognising again) for a run number;
 - `document_checks`: the results of the checks, one row per check of a document (`details` holds the numbers of similar documents for `DUPLICATE`);
 - `document_audit`: the journal of changes;
 - `vat_rates`: the VAT rates and the dates they apply;
@@ -604,10 +625,10 @@ What's covered:
 - confirmation: required fields, accepted and new warnings, accepting again after unconfirm, creating a verified document that leaves no trace on refusal, and a simultaneous confirm and edit;
 - the registry: every filter and sort, case-insensitive search and search with wildcards, the last day of a period and other users' documents;
 - Excel: the file opens again, numbers, dates and formats, the file name and `filename*`, only verified documents, the summary sheet, formula protection, and 422 instead of an empty or too large file;
-- that `llm.py` and `cache.py` aren't connected to any route now and have no tests: stage 4 rewrites them together with recognition;
+- recognition: retries and the circuit breaker, preprocessing (a page turned by 90° and 180°, a 7° tilt, a sheet on a dark table, the quality warnings), Tesseract (Russian, Kazakh, orientation), the luna6 client and the LLM client against a replaced server (two 503s and a success, a 400 without retries, an off-schema answer), the type detection, the rule-based parser, the confidence rules, the QR code (and that its link is never opened), the assembly of fields, the new checks, and the whole pipeline through the API: the fallback modes, an instruction hidden in the text, resuming after a crash without calling luna6 or the model again, recognising again with kept edits and the bulk action;
 - uploading: each format, the format taken from the content and not the name, every error text, the limits (10 MB, 10 pages, 20 files, 50 megapixels), duplicates (also in one request, from two users, after a delete and in a simultaneous race), a body that is too large, a down storage (503) and a down Redis (the upload still succeeds);
 - the storage client (retries with the delays of the spec, what counts as unavailable), the queue (one job to one consumer, taking over an unacknowledged job, a flushed Redis, delayed jobs) and original files and page images with their 404 and 503 cases;
-- the worker: the stub processing, a damaged file, a job delivered twice, a document deleted before and during processing, a late result of a taken-over document, the retry delays, giving up after six attempts, the heartbeat and a graceful stop; the periodic tasks (a flushed Redis with ten waiting documents, stuck documents, two workers, orphan objects, expired tokens);
+- the worker: processing, a damaged file, a job delivered twice, a document deleted before and during processing, a late result of a taken-over document, the retry delays, giving up after six attempts, the heartbeat and a graceful stop; the periodic tasks (a flushed Redis with ten waiting documents, stuck documents, two workers, orphan objects, expired tokens);
 - choosing a type, recognising again and filling in manually, including a competing confirm and recognise-again of which exactly one wins;
 - registration, sign-in, `/me`, token refresh, single use of a refresh token, an expired refresh token, sign-out, a duplicate email in any letter case, a too long email or password and a too short password;
 - that sign-in runs exactly one argon2 check whether the password is right or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
@@ -620,9 +641,10 @@ Before each test the tables and the cache are cleared. Before each test a user i
 
 ## Plans
 
-- Comparison of a receipt with its QR code (the `QR_MATCH` check is always `skipped` for now).
 - A Telegram bot as a second way to send documents.
-- Recognition of the pictures: preprocessing, OCR and a language model (the worker has a stub for now).
+- Remembering how you fix a category, so the same item gets it next time.
+- A mode that never sends documents to outside services (Tesseract and rules only).
+- Checking the QR parameters and the operators' domains against real receipts (the evaluation set of the specification).
 - Measuring the upload of 20 files of 10 MB against a real MinIO: `scripts/bench_upload.py --confirm` (the server's own work takes about 0.8 s, writing to storage is added on top).
 - A web interface.
 - Rate limiting for sign-in attempts.

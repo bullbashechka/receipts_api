@@ -16,6 +16,7 @@ import logging
 import math
 import threading
 import warnings
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -25,19 +26,30 @@ import pypdfium2 as pdfium
 from PIL import Image, ImageOps, UnidentifiedImageError
 from psycopg_pool import ConnectionPool
 
+import classify
 import config
+import extraction
 import ocr
 import preprocess
+import qr
+import recognition
+from cache import ParseCache
+from confidence import Page
 from db import (
     ClaimedDocument,
     PageState,
     RecognizedDocument,
+    fetch_categories,
     fetch_page_states,
+    fetch_stage_results,
+    fetch_vat_rates,
     save_page,
     save_page_text,
+    save_stage_result,
 )
 from documents import registry_columns
 from handwriting import plain_text
+from llm import Extraction, LLMClient
 from luna6 import Luna6Client
 from resilience import Deadline
 from storage import Storage, original_key, page_key
@@ -261,12 +273,57 @@ def _read_pages(
         return fetch_page_states(conn, doc.id)
 
 
+def _stage(
+    doc: ClaimedDocument,
+    pool: ConnectionPool,
+    stages: dict[str, Any],
+    name: str,
+    compute: Callable[[], dict[str, Any]],
+    *,
+    valid: Callable[[dict[str, Any]], bool] = lambda result: True,
+) -> dict[str, Any]:
+    """Результат этапа: готовый из прошлой попытки (если он ещё годится) или вычисленный и
+    сразу сохранённый под меткой захвата."""
+    ready = stages.get(name)
+    if ready is not None and valid(ready):
+        return ready
+
+    result = compute()
+    with pool.connection() as conn:
+        saved = save_stage_result(
+            conn,
+            doc.id,
+            doc.lease,
+            run_number=doc.run_number,
+            stage=name,
+            result=result,
+        )
+    if not saved:
+        raise LeaseLostError
+    stages[name] = result
+    return result
+
+
+def _qr_stage(
+    doc: ClaimedDocument, pages: list[PageState], storage: Storage
+) -> dict[str, Any]:
+    """QR-коды на обработанных и исходных страницах (PRD §6.8). Ссылки не открываются."""
+    images: list[bytes] = []
+    for state in pages:
+        for key in (state.processed_key, state.original_key):
+            if key:
+                images.append(storage.get(key))
+    return qr.scan(images).to_json()
+
+
 def run(
     doc: ClaimedDocument,
     *,
     pool: ConnectionPool,
     storage: Storage,
     luna6: Luna6Client | None,
+    llm: LLMClient | None = None,
+    cache: ParseCache | None = None,
 ) -> Failed | Recognized:
     """Прогоняет документ по этапам конвейера. Бросает CorruptFileError, ObjectNotFoundError,
     сбои хранилища, базы и Tesseract (их обрабатывает worker) и LeaseLostError."""
@@ -274,20 +331,125 @@ def run(
     pages = _read_pages(doc, pages, pool, storage, luna6)
     page_count = len(pages)
 
-    texts = [state.ocr_text or "" for state in pages]
-    if not any(plain_text(text).strip() for text in texts):
+    texts = [plain_text(state.ocr_text or "") for state in pages]
+    if not any(text.strip() for text in texts):
         return Failed(NO_TEXT, page_count)
 
     engine = ocr.document_engine([state.ocr_engine or "" for state in pages])
+    text = "\f".join(texts)
+    details: dict[str, Any] = {"ocr_engine": engine, "pages": page_count}
 
-    recognized = RecognizedDocument(
-        type=doc.type,
-        fields={},
-        registry=registry_columns(doc.type, {}),
-        lines=[],
-        ocr_engine=engine,
-        parse_mode=None,
-        recognition={},
+    with pool.connection() as conn:
+        stages = fetch_stage_results(conn, doc.id, doc.run_number)
+
+    # Бюджет времени на определение типа и разбор: когда он исчерпан, LLM пропускается.
+    deadline = Deadline(config.PARSE_BUDGET_SECONDS)
+
+    scan = qr.QrScan.from_json(
+        _stage(doc, pool, stages, "qr", lambda: _qr_stage(doc, pages, storage))
     )
-    details = {"ocr_engine": engine, "parse_mode": None, "pages": page_count}
-    return Recognized(recognized, page_count, details)
+
+    # Тип, который выбрал человек, не определяется заново (PRD §6.10).
+    detected: classify.Detected | None = None
+    doc_type = doc.type
+    if doc.type_source != "user" or doc.type == "unknown":
+        found = _stage(
+            doc,
+            pool,
+            stages,
+            "type",
+            lambda: vars(
+                classify.classify(
+                    text, fiscal_qr=bool(scan.fiscal), llm=llm, deadline=deadline
+                )
+            ),
+        )
+        detected = classify.Detected(**found)
+        doc_type = detected.type
+        details["type_method"] = detected.method
+
+    details["type"] = doc_type
+    type_meta = None if detected is None else vars(detected)
+
+    if doc_type not in ("receipt", "z2"):
+        document = RecognizedDocument(
+            type=doc_type,
+            fields={},
+            registry=registry_columns(doc_type, {}),
+            lines=[],
+            ocr_engine=engine,
+            parse_mode=None,
+            recognition={"type_detection": type_meta},
+        )
+        return Recognized(document, page_count, {**details, "parse_mode": None})
+
+    with pool.connection() as conn:
+        categories = fetch_categories(conn)
+        rates = fetch_vat_rates(conn)
+
+    def compute_extraction() -> dict[str, Any]:
+        extracted = extraction.extract(
+            doc_type,
+            text,
+            llm=llm,
+            cache=cache,
+            categories=[category.name for category in categories],
+            vat_rates=[(rate.code, rate.name) for rate in rates],
+            deadline=deadline,
+        )
+        return {
+            "type": doc_type,
+            "mode": extracted.mode,
+            "extraction": extracted.extraction.to_json(),
+        }
+
+    # Результат разбора годится, только если он для того же типа: после смены типа поля
+    # извлекаются заново, но тот же текст не перечитывается.
+    stored = _stage(
+        doc,
+        pool,
+        stages,
+        "extract",
+        compute_extraction,
+        valid=lambda result: result.get("type") == doc_type,
+    )
+
+    assembled = recognition.assemble(
+        doc_type=doc_type,
+        detected=detected,
+        extraction=Extraction.from_json(stored["extraction"]),
+        parse_mode=stored["mode"],
+        pages=[
+            Page(text=state.ocr_text or "", engine=state.ocr_engine or "")
+            for state in pages
+        ],
+        qr=scan,
+        categories={
+            category.name.strip().lower(): category.id for category in categories
+        },
+        vat_codes={rate.code for rate in rates},
+    )
+
+    # Исправленное человеком до «Распознать заново» остаётся, если тип тот же. Правка
+    # сильнее QR: расхождение покажет проверка QR_MATCH.
+    fields = assembled.fields
+    lines = assembled.lines
+    lines_edited = False
+    kept = stages.get("kept")
+    if kept and kept.get("type") == doc_type:
+        fields = {**fields, **kept["fields"]}
+        if kept.get("lines") is not None:
+            lines = recognition.restore_kept_lines(doc_type, kept["lines"])
+            lines_edited = True
+
+    document = RecognizedDocument(
+        type=doc_type,
+        fields=fields,
+        registry=registry_columns(doc_type, fields),
+        lines=lines,
+        ocr_engine=engine,
+        parse_mode=stored["mode"],
+        recognition={**assembled.recognition, "type_detection": type_meta},
+        lines_edited=lines_edited,
+    )
+    return Recognized(document, page_count, {**details, "parse_mode": stored["mode"]})

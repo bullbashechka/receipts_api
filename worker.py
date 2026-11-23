@@ -41,7 +41,7 @@ from db import (
     save_audit,
     touch_documents,
 )
-from deps import job_queue, luna6_client, pool, storage
+from deps import job_queue, llm_client, luna6_client, parse_cache, pool, storage
 from jobs import Job
 from logging_setup import (
     bind_log_context,
@@ -49,7 +49,7 @@ from logging_setup import (
     setup_logging,
     start_log_context,
 )
-from review import recheck_document
+from review import recheck_after_recognition
 from storage import ObjectNotFoundError, StorageUnavailableError, document_prefix
 from tesseract import TesseractUnavailableError
 
@@ -140,7 +140,9 @@ def _finish(
                 details={**(details or {}), "run_number": claimed.run_number},
             )
             # Выбранный человеком тип сохраняется: у документа с типом проверки считаются.
-            recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+            recheck_after_recognition(
+                conn=conn, document_id=document_id, user_id=user_id
+            )
         else:
             exists = conn.execute(
                 "SELECT 1 FROM documents WHERE id = %s", (document_id,)
@@ -232,7 +234,14 @@ def _process(claimed: ClaimedDocument) -> None:
         return
 
     try:
-        outcome = pipeline.run(claimed, pool=pool, storage=storage, luna6=luna6_client)
+        outcome = pipeline.run(
+            claimed,
+            pool=pool,
+            storage=storage,
+            luna6=luna6_client,
+            llm=llm_client,
+            cache=parse_cache,
+        )
         if isinstance(outcome, pipeline.Failed):
             _finish(claimed, failure=outcome.reason, page_count=outcome.page_count)
         else:

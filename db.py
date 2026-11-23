@@ -1,3 +1,4 @@
+import json
 import re
 from collections import defaultdict
 from collections.abc import Collection, Sequence
@@ -229,7 +230,7 @@ _REGISTRY_KEYS = (
 _DOCUMENT_COLUMNS = (
     "id, type, type_source, status, source, version, created_at, updated_at, "
     "confirmed_at, warnings_count, file_name, file_format, page_count, run_number, "
-    "last_error AS failure_reason, "
+    "last_error AS failure_reason, ocr_engine, parse_mode, recognition, "
     f"fields, {', '.join(_REGISTRY_KEYS)}"
 )
 
@@ -752,7 +753,8 @@ def lock_document(
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
-            SELECT type, type_source, source, file_format, status, version, fields
+            SELECT type, type_source, source, file_format, status, version, fields,
+                   recognition
             FROM documents
             WHERE id = %s
             AND user_id = %s
@@ -806,7 +808,8 @@ def apply_patch(
             UPDATE documents
             SET fields = %s, doc_number = %s, doc_date = %s, issued_at = %s,
                 counterparty_name = %s, counterparty_bin = %s, fiscal_sign = %s,
-                total = %s, vat_total = %s, version = version + 1, updated_at = now()
+                total = %s, vat_total = %s, version = version + 1, updated_at = now(),
+                lines_edited = lines_edited OR %s
             WHERE id = %s
             """,
             (
@@ -819,6 +822,7 @@ def apply_patch(
                 registry["fiscal_sign"],
                 registry["total"],
                 registry["vat_total"],
+                bool(plan.delete_line_ids or plan.update_lines or plan.insert_lines),
                 document_id,
             ),
         )
@@ -982,6 +986,8 @@ class RecognizedDocument:
     ocr_engine: str | None
     parse_mode: str | None
     recognition: dict[str, Any]
+    # Строки взяты из правок пользователя (при «Распознать заново»), а не из распознавания.
+    lines_edited: bool = False
 
 
 def finish_processing(
@@ -1026,7 +1032,7 @@ def finish_processing(
                 SET type = %s, fields = %s, doc_number = %s, doc_date = %s,
                     issued_at = %s, counterparty_name = %s, counterparty_bin = %s,
                     fiscal_sign = %s, total = %s, vat_total = %s, ocr_engine = %s,
-                    parse_mode = %s, recognition = %s
+                    parse_mode = %s, recognition = %s, lines_edited = %s
                 WHERE id = %s
                 """,
                 (
@@ -1043,6 +1049,7 @@ def finish_processing(
                     recognized.ocr_engine,
                     recognized.parse_mode,
                     Jsonb(recognized.recognition),
+                    recognized.lines_edited,
                     document_id,
                 ),
             )
@@ -1223,26 +1230,109 @@ def _clear_content(
         cur.execute("DELETE FROM document_pages WHERE document_id = %s", (document_id,))
 
 
-def change_type(conn: psycopg.Connection, document_id: int, new_type: str) -> None:
+def change_type(conn: psycopg.Connection, document_id: int, new_type: str) -> bool:
     """Тип выбран человеком: поля, строки и проверки прежнего типа заменяются пустыми
-    (PRD §6.6), документ становится «требует проверки». Вызывается под lock_document."""
+    (PRD §6.6). Если у документа есть распознанный текст, он снова уходит в очередь («загружен»):
+    worker извлечёт поля нового типа из сохранённого текста без нового OCR. Иначе полей
+    не из чего извлекать, и документ остаётся «требует проверки» с пустыми полями.
+    Возвращает True, если документ поставлен в очередь (после коммита нужно поставить задание).
+    Вызывается под lock_document."""
     with conn.cursor() as cur:
         cur.execute(
-            f"""
-            UPDATE documents
-            SET type = %s, type_source = 'user', status = 'needs_review', {_CLEARED}
-            WHERE id = %s
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM document_pages
+                WHERE document_id = %s AND ocr_text IS NOT NULL AND btrim(ocr_text) <> ''
+            )
             """,
-            (new_type, document_id),
+            (document_id,),
         )
+        row = cur.fetchone()
+        has_text = bool(row and row[0])
+
+        if has_text:
+            cur.execute(
+                f"""
+                UPDATE documents
+                SET type = %s, type_source = 'user', status = 'uploaded', queued_at = now(),
+                    attempts = 0, processing_lease = NULL, heartbeat_at = NULL,
+                    processing_started_at = NULL, processed_at = NULL,
+                    recognition = NULL, parse_mode = NULL, lines_edited = false,
+                    {_CLEARED}
+                WHERE id = %s
+                """,
+                (new_type, document_id),
+            )
+            cur.execute(
+                "DELETE FROM document_stage_results "
+                "WHERE document_id = %s AND stage IN ('extract', 'kept')",
+                (document_id,),
+            )
+        else:
+            cur.execute(
+                f"""
+                UPDATE documents
+                SET type = %s, type_source = 'user', status = 'needs_review', {_CLEARED}
+                WHERE id = %s
+                """,
+                (new_type, document_id),
+            )
         _clear_content(cur, document_id)
 
+    return has_text
 
-def restart_recognition(conn: psycopg.Connection, document_id: int) -> int:
-    """«Распознать заново» (PRD §6.10): извлечённые поля и правки удаляются, номер прогона
-    растёт, документ снова «загружен». Тип, который выбрал человек, остаётся, определённый
-    системой сбрасывается. Возвращает номер нового прогона. Вызывается под lock_document."""
-    with conn.cursor() as cur:
+
+def _json_safe(value: Any) -> Any:
+    """Значения строк (Decimal, даты) в виде, который принимает JSONB."""
+    return json.loads(json.dumps(value, default=str))
+
+
+@dataclass(frozen=True)
+class Restart:
+    run_number: int
+    kept_fields: int
+    kept_lines: bool
+
+
+def restart_recognition(conn: psycopg.Connection, document_id: int) -> Restart:
+    """«Распознать заново» (PRD §6.10): документ снова «загружен», номер прогона растёт, всё
+    извлечённое удаляется. Исправленное человеком сохраняется: поля с источником user и, если
+    он менял строки, строки (этап `kept`, их вернёт worker, когда тип совпадёт). Тип, который
+    выбрал человек, остаётся, определённый системой сбрасывается. Вызывается под lock_document."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT type, fields, lines_edited FROM documents WHERE id = %s",
+            (document_id,),
+        )
+        before = cur.fetchone()
+        if before is None:
+            raise RuntimeError("документ исчез под блокировкой")
+
+        kept_fields = {
+            code: item
+            for code, item in before["fields"].items()
+            if item.get("source") == "user"
+        }
+        kept_lines: list[dict[str, Any]] | None = None
+        if before["lines_edited"]:
+            cur.execute(
+                f"""
+                SELECT confidence, sources, {", ".join(LINE_COLUMNS)}
+                FROM document_lines WHERE document_id = %s ORDER BY position
+                """,
+                (document_id,),
+            )
+            kept_lines = [
+                {
+                    "columns": _json_safe(
+                        {column: row[column] for column in LINE_COLUMNS}
+                    ),
+                    "confidence": row["confidence"],
+                    "sources": row["sources"],
+                }
+                for row in cur.fetchall()
+            ]
+
         cur.execute(
             f"""
             UPDATE documents
@@ -1250,19 +1340,63 @@ def restart_recognition(conn: psycopg.Connection, document_id: int) -> int:
                 type = CASE WHEN type_source = 'user' THEN type ELSE 'unknown' END,
                 run_number = run_number + 1, attempts = 0, queued_at = now(),
                 processing_lease = NULL, heartbeat_at = NULL,
-                processing_started_at = NULL, processed_at = NULL, {_CLEARED}
+                processing_started_at = NULL, processed_at = NULL,
+                ocr_engine = NULL, parse_mode = NULL, recognition = NULL,
+                lines_edited = false, {_CLEARED}
             WHERE id = %s
             RETURNING run_number
             """,
             (document_id,),
         )
         row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("документ исчез под блокировкой")
+        run_number = int(row["run_number"])
+
         _clear_content(cur, document_id, with_pages=True)
+        cur.execute(
+            "DELETE FROM document_stage_results WHERE document_id = %s", (document_id,)
+        )
 
-    if row is None:
-        raise RuntimeError("документ исчез под блокировкой")
+        if before["type"] != "unknown" and (kept_fields or kept_lines):
+            cur.execute(
+                """
+                INSERT INTO document_stage_results (document_id, run_number, stage, result)
+                VALUES (%s, %s, 'kept', %s)
+                """,
+                (
+                    document_id,
+                    run_number,
+                    Jsonb(
+                        {
+                            "type": before["type"],
+                            "fields": kept_fields,
+                            "lines": kept_lines,
+                        }
+                    ),
+                ),
+            )
+        else:
+            kept_fields, kept_lines = {}, None
 
-    return int(row[0])
+    return Restart(run_number, len(kept_fields), kept_lines is not None)
+
+
+def fetch_degraded_document_ids(conn: psycopg.Connection, user_id: int) -> list[int]:
+    """Документы пользователя «на проверке», распознанные в резервном режиме (резервный OCR
+    или резервный разбор): их можно отправить на повторное распознавание одним действием."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id FROM documents
+            WHERE user_id = %s AND source <> 'manual' AND file_format IS NOT NULL
+              AND status = 'needs_review'
+              AND (ocr_engine IN ('tesseract', 'mixed') OR parse_mode = 'rules')
+            ORDER BY id
+            """,
+            (user_id,),
+        )
+        return [row[0] for row in cur.fetchall()]
 
 
 def reopen_failed(conn: psycopg.Connection, document_id: int) -> None:

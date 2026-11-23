@@ -6,6 +6,7 @@ recheck_document читает документ, запускает провер�
 откат убирает и то, и другое. Версию документа проверки не поднимают: это не правка.
 """
 
+import re
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
@@ -35,7 +36,21 @@ from db import (
     transition_status,
 )
 from derive import derive
-from documents import HEADER_MODELS, Status, registry_columns
+from documents import (
+    HEADER_MODELS,
+    SOURCE_OCR_LLM,
+    SOURCE_OCR_RULES,
+    LineRecord,
+    Status,
+    registry_columns,
+)
+
+# Поле из непройденной проверки получает уверенность не выше этой (PRD §6.9): проверка
+# нашла в данных ошибку, и поле нужно сверить с изображением.
+FAILED_CHECK_CONFIDENCE = 0.4
+
+_OCR_SOURCES = (SOURCE_OCR_LLM, SOURCE_OCR_RULES)
+_LINE_PATH = re.compile(r"lines\[(\d+)\]\.(\w+)")
 
 
 @dataclass(frozen=True)
@@ -100,6 +115,7 @@ def recheck_document(
         vat_rates=rates,
         today=datetime.now(APP_TZ).date(),
         duplicate_ids=fetch_duplicate_ids(conn=conn, document_id=document_id),
+        recognition=state.recognition,
     )
 
     results = run_checks(snapshot, context)
@@ -118,6 +134,84 @@ def recheck_document(
         warnings_count=warnings_count,
         missing=missing_required(snapshot),
     )
+
+
+def _lower_confidence_of_failed_fields(
+    conn: psycopg.Connection, document_id: int, user_id: int, run: CheckRun
+) -> bool:
+    """Ограничивает уверенность распознанных полей, которые участвуют в непройденных
+    проверках. Значения из QR и правки пользователя не трогает. True, если что-то изменилось."""
+    state = lock_document(conn=conn, document_id=document_id, user_id=user_id)
+    if state is None:
+        return False
+
+    header_codes: set[str] = set()
+    line_codes: dict[int, set[str]] = {}
+    for result in run.failed:
+        for path in result.fields:
+            if path.startswith("fields."):
+                header_codes.add(path.removeprefix("fields."))
+            elif match := _LINE_PATH.fullmatch(path):
+                line_codes.setdefault(int(match[1]), set()).add(match[2])
+
+    changed = False
+    fields = dict(state.fields)
+    for code in header_codes:
+        item = fields.get(code)
+        if (
+            item is not None
+            and item.get("source") in _OCR_SOURCES
+            and (item.get("confidence") or 0) > FAILED_CHECK_CONFIDENCE
+        ):
+            fields[code] = {**item, "confidence": FAILED_CHECK_CONFIDENCE}
+            changed = True
+
+    line_updates: list[tuple[int, int, LineRecord]] = []
+    for line in fetch_line_states(conn=conn, document_id=document_id):
+        confidence = dict(line.confidence)
+        touched = False
+        for code in line_codes.get(line.position, ()):
+            if (
+                line.sources.get(code) in _OCR_SOURCES
+                and confidence.get(code, 0) > FAILED_CHECK_CONFIDENCE
+            ):
+                confidence[code] = FAILED_CHECK_CONFIDENCE
+                touched = True
+        if touched:
+            changed = True
+            line_updates.append(
+                (
+                    line.id,
+                    line.position,
+                    LineRecord(line.columns, confidence, line.sources),
+                )
+            )
+
+    if changed:
+        save_derived(
+            conn=conn,
+            document_id=document_id,
+            fields=fields,
+            registry=registry_columns(state.type, fields),
+            line_updates=line_updates,
+        )
+    return changed
+
+
+def recheck_after_recognition(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> CheckRun | None:
+    """Проверки свежераспознанного документа и правило уверенности для полей из непройденных
+    проверок (PRD §6.9). Правило применяется один раз, здесь: после правки пользователя поле
+    и так уверенное (1,0), а повторные пересчёты его не трогают."""
+    run = recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+    if run is None:
+        return None
+
+    if _lower_confidence_of_failed_fields(conn, document_id, user_id, run):
+        # Число замечаний зависит от уверенности: считаем заново.
+        return recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+    return run
 
 
 def verify_document(

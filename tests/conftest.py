@@ -13,7 +13,7 @@ import pytest
 import redis
 from alembic import command
 from alembic.config import Config
-from fakes import FakeLuna6
+from fakes import FakeLLM, FakeLuna6
 from fastapi.testclient import TestClient
 
 from api import app
@@ -65,6 +65,17 @@ def fake_luna6(monkeypatch) -> FakeLuna6:
 
     fake = FakeLuna6()
     monkeypatch.setattr(worker, "luna6_client", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def fake_llm(monkeypatch) -> FakeLLM:
+    """OpenAI в тестах подменён: по умолчанию тип «не удалось определить», поэтому документ
+    после обработки остаётся без полей, как и положено сервису, которого в тестах нет."""
+    import worker
+
+    fake = FakeLLM()
+    monkeypatch.setattr(worker, "llm_client", fake)
     return fake
 
 

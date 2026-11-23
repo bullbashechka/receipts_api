@@ -95,6 +95,26 @@ def test_the_long_side_is_limited_to_three_thousand(receipt):
     assert max(result.size) <= 3000
 
 
+@pytest.mark.parametrize(
+    "page",
+    [
+        pytest.param(Image.new("RGB", (1000, 1000), (255, 255, 255)), id="blank"),
+        pytest.param(Image.new("RGB", (64, 48), (200, 30, 30)), id="tiny"),
+    ],
+)
+def test_a_blank_or_tiny_page_does_not_wake_tesseract_for_its_orientation(
+    page, monkeypatch
+):
+    def forbidden(png):
+        raise AssertionError("ориентацию пустой страницы определять незачем")
+
+    monkeypatch.setattr(tesseract, "detect_orientation", forbidden)
+
+    result, _ = run(page)
+
+    assert result.size == page.size
+
+
 def test_the_result_is_grayscale_with_more_contrast_than_the_source():
     pale = Image.new("RGB", (1000, 1000), (170, 170, 170))
     pale.paste(

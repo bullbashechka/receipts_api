@@ -267,6 +267,10 @@ def test_register_same_mail(client: TestClient, payload):
         pytest.param(
             "POST", "/documents/1/manual", {"version": 1}, id="fill_document_manually"
         ),
+        pytest.param(
+            "POST", "/documents/reprocess-degraded", None, id="reprocess_degraded"
+        ),
+        pytest.param("GET", "/documents/1/ocr-text", None, id="get_ocr_text"),
         pytest.param("GET", "/documents/1/file", None, id="download_file"),
         pytest.param(
             "GET", "/documents/1/pages/1/image", None, id="download_page_image"

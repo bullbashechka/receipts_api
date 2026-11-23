@@ -86,8 +86,20 @@ def _shrunk(image: np.ndarray, side: int) -> tuple[np.ndarray, float]:
 # --- этапы ---
 
 
+# Страница, на которой Tesseract нечего оценивать: слишком мала или почти однородна (пустая).
+# Для неё он только тратит около секунды и всё равно ответит ошибкой.
+MIN_ORIENTATION_SIDE = 200
+MIN_ORIENTATION_CONTRAST = 8.0
+
+
 def _rotate_to_upright(image: np.ndarray) -> np.ndarray:
     small, _ = _shrunk(_gray(image), 1500)
+    if (
+        min(small.shape[:2]) < MIN_ORIENTATION_SIDE
+        or small.std() < MIN_ORIENTATION_CONTRAST
+    ):
+        return image
+
     orientation = tesseract.detect_orientation(_encode(small))
 
     if (

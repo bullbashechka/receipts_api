@@ -56,11 +56,24 @@ def audit_actions(client: TestClient, document_id: int) -> list[str]:
     return [e["action"] for e in client.get(f"/documents/{document_id}/audit").json()]
 
 
+def forget_text(sql, document_id: int) -> None:
+    """У документа нет распознанного текста (как после заглушки этапа 3): смена типа тогда не
+    извлекает поля, а оставляет их пустыми. Со словом «текст» случаи покрывает
+    test_recognition_actions.py."""
+    sql(
+        "UPDATE document_pages SET ocr_text = NULL, ocr_engine = NULL "
+        "WHERE document_id = %s",
+        (document_id,),
+    )
+
+
 @pytest.fixture
-def processed(upload_document, process_jobs) -> int:
-    """Загруженный и обработанный заглушкой документ: «требует проверки», тип не выбран."""
+def processed(upload_document, process_jobs, sql) -> int:
+    """Загруженный и обработанный документ без распознанного текста: «требует проверки»,
+    тип не выбран."""
     document_id = upload_document()
     process_jobs()
+    forget_text(sql, document_id)
     return document_id
 
 
@@ -212,6 +225,7 @@ def test_reprocessing_clears_the_fields_and_queues_the_document_again(
 ):
     document_id = upload_document()
     process_jobs()
+    forget_text(sql, document_id)
     choose_type(client, document_id, "receipt")
     client.patch(
         f"/documents/{document_id}",

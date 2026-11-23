@@ -178,6 +178,22 @@ class RegistryOut(BaseModel):
     vat_total: Decimal | None
 
 
+class ReprocessDegradedOut(BaseModel):
+    """Сколько документов из резервного режима отправлено на повторное распознавание."""
+
+    count: int
+    document_ids: list[int]
+
+
+class QrOut(BaseModel):
+    """QR-код чека (PRD §6.8): что с ним вышло и что в нём записано. `data` значения из QR,
+    `replaced` то, что было прочитано с фото вместо них (показывается рядом с полем)."""
+
+    status: str
+    data: dict[str, Any]
+    replaced: dict[str, Any]
+
+
 class DocumentOut(BaseModel):
     id: int
     type: str
@@ -197,6 +213,11 @@ class DocumentOut(BaseModel):
     run_number: int
     # Причина статуса «ошибка обработки», на русском; в остальных статусах пусто.
     failure_reason: str | None
+    # Чем документ распознан: luna6, tesseract или mixed; llm или rules (PRD §6.5, §6.7).
+    ocr_engine: str | None = None
+    parse_mode: str | None = None
+    # Что распознавание узнало о документе (данные QR, признаки); наружу идёт частями.
+    recognition: dict[str, Any] | None = Field(default=None, exclude=True)
     registry: RegistryOut
     fields: dict[str, FieldValueOut]
     lines: list[LineOut]
@@ -207,6 +228,24 @@ class DocumentOut(BaseModel):
     @property
     def status_name(self) -> str:
         return STATUS_NAMES[self.status]
+
+    @computed_field
+    @property
+    def fallback_ocr(self) -> bool:
+        """Документ прочитан резервным OCR («Резервный OCR»)."""
+        return self.ocr_engine in ("tesseract", "mixed")
+
+    @computed_field
+    @property
+    def fallback_parse(self) -> bool:
+        """Поля извлечены правилами, а не моделью («Резервный разбор»)."""
+        return self.parse_mode == "rules"
+
+    @computed_field
+    @property
+    def qr(self) -> QrOut | None:
+        meta = (self.recognition or {}).get("qr")
+        return None if meta is None else QrOut(**meta)
 
     def snapshot(self) -> dict[str, Any]:
         """Документ целиком и только с заполненными полями: для журнала при удалении, чтобы
@@ -285,3 +324,4 @@ class DocumentState(BaseModel):
     status: Status
     version: int
     fields: dict[str, Any]
+    recognition: dict[str, Any] | None = None

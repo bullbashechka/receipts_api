@@ -341,7 +341,11 @@ STATUS_NAMES: dict[Status, str] = {
 # Источники значений поля (PRD §5). Введённое человеком значение всегда уверенное.
 SOURCE_USER = "user"
 SOURCE_COMPUTED = "computed"
+SOURCE_OCR_LLM = "ocr_llm"
+SOURCE_OCR_RULES = "ocr_rules"
+SOURCE_QR = "qr"
 USER_CONFIDENCE = 1.0
+QR_CONFIDENCE = 1.0
 
 # Колонки document_lines, общие для чека и З-2.
 LINE_COLUMNS = (
@@ -436,6 +440,32 @@ def new_line_record(doc_type: str, line: BaseModel, position: int) -> LineRecord
         confidence=dict.fromkeys(values, USER_CONFIDENCE),
         sources=sources,
     )
+
+
+def recognized_line_record(
+    doc_type: str,
+    values: Mapping[str, Any],
+    confidence: Mapping[str, float],
+    sources: Mapping[str, str],
+    position: int,
+) -> LineRecord:
+    """Строка, извлечённая из документа: значения по кодам полей с их уверенностью и
+    источником. Недостающее заполняется само, как у введённой вручную: количество в строке
+    чека равно 1, номер по порядку в З-2 равен позиции (источник computed)."""
+    values = dict(values)
+    confidence = dict(confidence)
+    sources = dict(sources)
+
+    if doc_type == "receipt" and "quantity" not in values:
+        values["quantity"] = Decimal(1).quantize(_THOUSANDTHS)
+        sources["quantity"] = SOURCE_COMPUTED
+        confidence["quantity"] = USER_CONFIDENCE
+    if doc_type == "z2" and "line_no" not in values:
+        values["line_no"] = position
+        sources["line_no"] = SOURCE_COMPUTED
+        confidence["line_no"] = USER_CONFIDENCE
+
+    return LineRecord(_to_columns(doc_type, values), confidence, sources)
 
 
 def expand_header(
