@@ -4,6 +4,7 @@ LLM и зависимость авторизации. Роутеры берут 
 import secrets
 from typing import Annotated
 
+import redis
 from argon2 import PasswordHasher
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -14,11 +15,13 @@ from config import (
     API_KEY,
     DATABASE_URL,
     OPENAI_SERVICE_TIMEOUT,
+    REDIS_URL,
     S3_ACCESS_KEY,
     S3_BUCKET,
     S3_ENDPOINT_URL,
     S3_SECRET_KEY,
 )
+from jobs import JobQueue
 from llm import LLMClient
 from logging_setup import bind_log_context
 from security import TokenInfoError, decode_token
@@ -37,6 +40,17 @@ DUMMY_PASSWORD_HASH = hasher.hash(secrets.token_urlsafe(32))
 pool = ConnectionPool(DATABASE_URL, open=False)
 
 llm_client = LLMClient(API_KEY, OPENAI_SERVICE_TIMEOUT)
+
+# Очередь распознавания. Таймауты короткие: недоступный Redis не должен подвешивать загрузку
+# файла, а постановка в очередь при сбое просто возвращает False (PRD §6.1).
+job_queue = JobQueue(
+    redis.Redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=5,
+    )
+)
 
 storage = Storage(
     endpoint_url=S3_ENDPOINT_URL,
