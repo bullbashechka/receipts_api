@@ -398,3 +398,59 @@ def test_created_document_is_journaled(client: TestClient):
     assert entry["new_value"] is None
     assert entry["request_id"] == "create-1"
     assert entry["created_at"]
+
+
+# --- Документ без типа: так выглядит загруженный файл, пока тип не выбран ---
+
+
+def test_document_of_unknown_type_is_readable(client: TestClient, insert_document):
+    document_id = insert_document(
+        status="needs_review", file_name="check.jpg", file_format="jpg", page_count=1
+    )
+
+    response = client.get(f"/documents/{document_id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["type"] == "unknown"
+    assert body["status"] == "needs_review"
+    assert body["fields"] == {}
+    assert body["lines"] == []
+    assert body["registry"]["total"] is None
+    assert body["file_name"] == "check.jpg"
+    assert body["file_format"] == "jpg"
+    assert body["page_count"] == 1
+
+
+def test_document_of_unknown_type_shows_in_the_registry(
+    client: TestClient, insert_document
+):
+    document_id = insert_document()
+
+    response = client.get("/documents", params={"type": "unknown"})
+
+    assert response.status_code == 200
+    assert [item["id"] for item in response.json()["items"]] == [document_id]
+
+
+def test_document_of_unknown_type_can_be_deleted(
+    client: TestClient, insert_document, sql
+):
+    document_id = insert_document(status="failed", last_error="Файл повреждён")
+
+    assert client.delete(f"/documents/{document_id}").status_code == 204
+
+    assert sql("SELECT 1 FROM documents WHERE id = %s", (document_id,)) == []
+    audit = sql(
+        "SELECT action FROM document_audit WHERE document_id = %s", (document_id,)
+    )
+    assert audit == [("deleted",)]
+
+
+def test_failed_document_exposes_the_reason(client: TestClient, insert_document):
+    document_id = insert_document(status="failed", last_error="Файл повреждён")
+
+    body = client.get(f"/documents/{document_id}").json()
+
+    assert body["status"] == "failed"
+    assert body["failure_reason"] == "Файл повреждён"

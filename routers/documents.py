@@ -94,6 +94,13 @@ def missing_fields_error(error: MissingFieldsError) -> RequestValidationError:
     )
 
 
+def choose_type_error() -> RequestValidationError:
+    """422: документ ещё без типа, поля и подтверждение появятся после выбора типа."""
+    return RequestValidationError(
+        [{"type": "missing", "loc": ("type",), "msg": "Выберите тип документа"}]
+    )
+
+
 def warnings_detail(error: WarningsNotAcknowledgedError) -> dict[str, Any]:
     """Тело 409: все непройденные проверки сейчас, чтобы диалог в интерфейсе собрался заново."""
     return {
@@ -316,6 +323,9 @@ def edit_document(
                 status_code=409, detail=unavailable_in_status(state.status)
             )
 
+        if state.type not in HEADER_MODELS:
+            raise choose_type_error()
+
         current_lines = fetch_line_states(conn=conn, document_id=document_id)
 
         try:
@@ -443,9 +453,7 @@ def confirm_document(
             )
 
         if state.type not in HEADER_MODELS:
-            raise RequestValidationError(
-                [{"type": "missing", "loc": ("type",), "msg": "Выберите тип документа"}]
-            )
+            raise choose_type_error()
 
         try:
             verify_document(

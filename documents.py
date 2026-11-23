@@ -441,10 +441,15 @@ def new_line_record(doc_type: str, line: BaseModel, position: int) -> LineRecord
 def expand_header(
     doc_type: str, stored_fields: Mapping[str, Any]
 ) -> dict[str, dict[str, Any]]:
-    """Все поля шапки типа документа: сохранённые как есть, остальные пустые."""
+    """Все поля шапки типа документа: сохранённые как есть, остальные пустые. У документа
+    без типа (загруженный файл, пока тип не выбран) полей нет."""
+    model = HEADER_MODELS.get(doc_type)
+
+    if model is None:
+        return {}
+
     return {
-        code: stored_fields.get(code) or _empty_field()
-        for code in HEADER_MODELS[doc_type].model_fields
+        code: stored_fields.get(code) or _empty_field() for code in model.model_fields
     }
 
 
@@ -454,7 +459,11 @@ def expand_line(
     confidence: Mapping[str, float],
     sources: Mapping[str, str],
 ) -> dict[str, dict[str, Any]]:
-    """Все поля строки типа документа по колонкам из базы, с кодами полей из PRD."""
+    """Все поля строки типа документа по колонкам из базы, с кодами полей из PRD. У документа
+    без типа строк нет."""
+    if doc_type not in LINE_MODELS:
+        return {}
+
     mapping = CODE_TO_COLUMN[doc_type]
     model = LINE_MODELS[doc_type].model_validate(
         {code: columns.get(column) for code, column in mapping.items()}
@@ -503,6 +512,18 @@ def _z2_columns(fields: Z2Fields) -> dict[str, Any]:
     }
 
 
+REGISTRY_COLUMN_NAMES = (
+    "doc_number",
+    "doc_date",
+    "issued_at",
+    "counterparty_name",
+    "counterparty_bin",
+    "fiscal_sign",
+    "total",
+    "vat_total",
+)
+
+
 def registry_columns(doc_type: str, stored_fields: Mapping[str, Any]) -> dict[str, Any]:
     """Колонки documents, дублирующие поля ради фильтров и сортировки реестра. Считаются
     из documents.fields при каждой записи и отдельно не меняются."""
@@ -513,6 +534,8 @@ def registry_columns(doc_type: str, stored_fields: Mapping[str, Any]) -> dict[st
             return _receipt_columns(ReceiptFields.model_validate(values))
         case "z2":
             return _z2_columns(Z2Fields.model_validate(values))
+        case "unknown":
+            return dict.fromkeys(REGISTRY_COLUMN_NAMES)
 
     raise ValueError(f"неизвестный тип документа: {doc_type}")
 

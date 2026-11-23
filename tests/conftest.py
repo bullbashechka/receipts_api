@@ -132,6 +132,46 @@ def sql() -> Callable[..., list[tuple]]:
 
 
 @pytest.fixture
+def insert_document(client: TestClient, sql) -> Callable[..., int]:
+    """Документ в нужном состоянии прямо в базе, как его оставляют приём файла и worker:
+    по умолчанию загруженный файл без типа. Владелец это текущий пользователь клиента,
+    если не указан user_id. Возвращает id."""
+
+    def _insert(
+        *,
+        status: str = "uploaded",
+        type: str = "unknown",
+        source: str = "web",
+        user_id: int | None = None,
+        sha256: str | None = None,
+        file_name: str | None = None,
+        file_format: str | None = None,
+        page_count: int | None = None,
+        last_error: str | None = None,
+    ) -> int:
+        owner = user_id if user_id is not None else client.get("/me").json()["id"]
+        ((document_id,),) = sql(
+            "INSERT INTO documents (user_id, type, status, source, sha256, file_name, "
+            "file_format, page_count, last_error) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (
+                owner,
+                type,
+                status,
+                source,
+                sha256,
+                file_name,
+                file_format,
+                page_count,
+                last_error,
+            ),
+        )
+        return document_id
+
+    return _insert
+
+
+@pytest.fixture
 def make_document(client: TestClient) -> Callable[..., dict]:
     def _make(type="receipt", fields=None, lines=None):
         response = client.post(

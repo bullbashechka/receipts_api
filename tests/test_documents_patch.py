@@ -559,3 +559,16 @@ def test_patch_foreign_document(
 
     assert response.status_code == 404
     assert client.get(f"/documents/{receipt['id']}").json() == receipt
+
+
+def test_patch_of_a_document_without_a_type_asks_to_choose_one(
+    client: TestClient, insert_document
+):
+    document_id = insert_document(status="needs_review")
+
+    response = client.patch(
+        f"/documents/{document_id}", json={"version": 1, "fields": {"total": "10.00"}}
+    )
+
+    assert response.status_code == 422
+    assert "тип" in response.text

@@ -33,6 +33,7 @@ from models import (
     DocumentState,
     FieldValueOut,
     LineOut,
+    PageOut,
     RegistryOut,
     Stat,
     UserLoginOut,
@@ -223,8 +224,10 @@ _REGISTRY_KEYS = (
 )
 
 _DOCUMENT_COLUMNS = (
-    "id, type, status, source, version, created_at, updated_at, confirmed_at, "
-    f"warnings_count, fields, {', '.join(_REGISTRY_KEYS)}"
+    "id, type, type_source, status, source, version, created_at, updated_at, "
+    "confirmed_at, warnings_count, file_name, file_format, page_count, run_number, "
+    "last_error AS failure_reason, "
+    f"fields, {', '.join(_REGISTRY_KEYS)}"
 )
 
 
@@ -347,6 +350,27 @@ def _documents_out(
             )
         )
 
+    cur.execute(
+        """
+        SELECT document_id, page_number, ocr_engine, warnings
+        FROM document_pages
+        WHERE document_id = ANY(%s)
+        ORDER BY document_id, page_number
+        """,
+        (list(types),),
+    )
+
+    pages_by_document: dict[int, list[PageOut]] = defaultdict(list)
+
+    for page in cur.fetchall():
+        pages_by_document[page["document_id"]].append(
+            PageOut(
+                page_number=page["page_number"],
+                ocr_engine=page["ocr_engine"],
+                warnings=page["warnings"],
+            )
+        )
+
     documents = []
 
     for row in rows:
@@ -363,6 +387,7 @@ def _documents_out(
                 fields={code: FieldValueOut(**item) for code, item in header.items()},
                 lines=lines_by_document.get(row["id"], []),
                 checks=checks_by_document.get(row["id"], []),
+                pages=pages_by_document.get(row["id"], []),
             )
         )
 

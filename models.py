@@ -176,6 +176,8 @@ class RegistryOut(BaseModel):
 class DocumentOut(BaseModel):
     id: int
     type: str
+    # Кто выбрал тип: system определила система, user выбрал человек (PRD §6.6).
+    type_source: str
     status: Status
     source: str
     version: int
@@ -183,6 +185,13 @@ class DocumentOut(BaseModel):
     updated_at: datetime
     confirmed_at: datetime | None
     warnings_count: int
+    # Исходный файл: у документов ручного ввода его нет, и поля пустые.
+    file_name: str | None
+    file_format: str | None
+    page_count: int | None
+    run_number: int
+    # Причина статуса «ошибка обработки», на русском; в остальных статусах пусто.
+    failure_reason: str | None
     registry: RegistryOut
     fields: dict[str, FieldValueOut]
     lines: list[LineOut]
