@@ -1021,6 +1021,64 @@ def touch_documents(conn: psycopg.Connection, leases: list[str]) -> None:
         )
 
 
+def try_task_lock(conn: psycopg.Connection, key: int) -> bool:
+    """Блокировка периодической задачи до конца транзакции. False, если задачу сейчас
+    выполняет другой экземпляр worker: тогда её пропускают."""
+    row = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,)).fetchone()
+    return row is not None and bool(row[0])
+
+
+def reset_stale_processing(conn: psycopg.Connection, silent_minutes: int) -> list[int]:
+    """Документы в «распознаётся», от которых давно нет отметки активности (обработчик упал),
+    возвращаются в «загружен» (PRD §6.10). Возвращает их номера."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'uploaded', processing_lease = NULL, heartbeat_at = NULL,
+                queued_at = now(), version = version + 1, updated_at = now()
+            WHERE status = 'processing'
+            AND coalesce(heartbeat_at, processing_started_at, updated_at)
+                < now() - make_interval(mins => %s)
+            RETURNING id
+            """,
+            (silent_minutes,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def bump_stale_uploaded(conn: psycopg.Connection, waiting_minutes: int) -> list[int]:
+    """Документы «загружен», которые ждут в очереди дольше положенного (Redis потерял задание
+    или не был доступен при приёме). Время ожидания начинается заново, чтобы документ не
+    ставили в очередь каждую минуту. Возвращает их номера."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET queued_at = now()
+            WHERE status = 'uploaded'
+            AND (queued_at IS NULL OR queued_at < now() - make_interval(mins => %s))
+            RETURNING id
+            """,
+            (waiting_minutes,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def delete_expired_refresh_tokens(conn: psycopg.Connection) -> int:
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM refresh_tokens WHERE expires_at < now()")
+        return cur.rowcount
+
+
+def fetch_existing_document_ids(
+    conn: psycopg.Connection, document_ids: list[int]
+) -> set[int]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM documents WHERE id = ANY(%s)", (document_ids,))
+        return {row[0] for row in cur.fetchall()}
+
+
 @dataclass(frozen=True)
 class DocumentFile:
     """Что известно об исходном файле документа. У документов ручного ввода file_format пуст."""

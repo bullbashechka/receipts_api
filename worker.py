@@ -28,6 +28,7 @@ import psycopg
 import redis
 from botocore.exceptions import ClientError
 
+import maintenance
 import pipeline
 from config import LOG_LEVEL, WORKER_CONCURRENCY
 from db import (
@@ -307,6 +308,22 @@ class Worker:
             ):
                 logger.warning(f"{what}: сбой, повтор позже")
 
+    def _daily(self) -> None:
+        """Ежедневная очистка: при запуске и затем раз в сутки."""
+        while True:
+            try:
+                maintenance.delete_expired_tokens()
+                maintenance.delete_orphan_objects()
+            except (
+                redis.RedisError,
+                psycopg.Error,
+                StorageUnavailableError,
+                ClientError,
+            ):
+                logger.warning("ежедневная очистка: сбой, повтор через сутки")
+            if self._stopping.wait(maintenance.DAILY_INTERVAL):
+                return
+
     def _beat(self) -> None:
         with _active_lock:
             leases = list(_active_leases)
@@ -326,6 +343,18 @@ class Worker:
                 args=(self.heartbeat_interval, self._beat, "отметка активности"),
                 daemon=True,
             ),
+        ]
+        helpers += [
+            threading.Thread(
+                target=self._every,
+                args=(
+                    maintenance.REQUEUE_INTERVAL,
+                    maintenance.requeue_stale,
+                    "возврат зависших документов",
+                ),
+                daemon=True,
+            ),
+            threading.Thread(target=self._daily, daemon=True),
         ]
         for thread in helpers:
             thread.start()
