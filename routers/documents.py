@@ -4,6 +4,7 @@
 иначе «stats» будет принят за номер документа.
 """
 
+from datetime import date
 from typing import Annotated, Any, Literal
 
 import psycopg
@@ -12,6 +13,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime
 
 from db import (
+    RegistryFilter,
     apply_patch,
     delete_document,
     fetch_audit,
@@ -175,12 +177,42 @@ def list_documents(
     doc_type: Annotated[
         Literal["receipt", "z2", "unknown"] | None, Query(alias="type")
     ] = None,
+    statuses: Annotated[list[Status] | None, Query(alias="status")] = None,
+    source: Literal["web", "telegram", "manual"] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    counterparty: Annotated[str | None, Query(max_length=100)] = None,
+    q: Annotated[str | None, Query(max_length=100)] = None,
+    has_warnings: bool | None = None,
+    ids: Annotated[str | None, Query(pattern=r"^\d{1,18}(,\d{1,18}){0,99}$")] = None,
+    sort: Literal[
+        "date", "-date", "uploaded_at", "-uploaded_at", "total", "-total"
+    ] = "-uploaded_at",
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> DocumentListOut:
+    """Реестр документов (PRD §6.15). Параметры status и ids принимают несколько значений:
+    ?status=needs_review&status=verified, ?ids=3,5,8."""
+    filters = RegistryFilter(
+        doc_type=doc_type,
+        statuses=[status.value for status in statuses] if statuses else None,
+        source=source,
+        date_from=date_from,
+        date_to=date_to,
+        counterparty=counterparty.strip() if counterparty else None,
+        q=q.strip() if q else None,
+        has_warnings=has_warnings,
+        ids=[int(item) for item in ids.split(",")] if ids else None,
+    )
+
     with pool.connection() as conn:
         return fetch_documents(
-            conn=conn, user_id=user_id, doc_type=doc_type, limit=limit, offset=offset
+            conn=conn,
+            user_id=user_id,
+            filters=filters,
+            sort=sort,
+            limit=limit,
+            offset=offset,
         )
 
 

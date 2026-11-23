@@ -1,5 +1,7 @@
+import re
 from collections import defaultdict
 from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -31,6 +33,7 @@ from models import (
     DocumentState,
     FieldValueOut,
     LineOut,
+    RegistryOut,
     Stat,
     UserLoginOut,
     UserOut,
@@ -210,9 +213,18 @@ _INSERT_LINE = (
     f"VALUES ({', '.join(['%s'] * (len(LINE_COLUMNS) + 4))})"
 )
 
+_REGISTRY_KEYS = (
+    "doc_number",
+    "doc_date",
+    "counterparty_name",
+    "counterparty_bin",
+    "total",
+    "vat_total",
+)
+
 _DOCUMENT_COLUMNS = (
     "id, type, status, source, version, created_at, updated_at, confirmed_at, "
-    "warnings_count, fields"
+    f"warnings_count, fields, {', '.join(_REGISTRY_KEYS)}"
 )
 
 
@@ -339,9 +351,15 @@ def _documents_out(
 
     for row in rows:
         header = expand_header(row["type"], row["fields"])
+        own = {
+            key: value
+            for key, value in row.items()
+            if key != "fields" and key not in _REGISTRY_KEYS
+        }
         documents.append(
             DocumentOut(
-                **{key: value for key, value in row.items() if key != "fields"},
+                **own,
+                registry=RegistryOut(**{key: row[key] for key in _REGISTRY_KEYS}),
                 fields={code: FieldValueOut(**item) for code, item in header.items()},
                 lines=lines_by_document.get(row["id"], []),
                 checks=checks_by_document.get(row["id"], []),
@@ -486,45 +504,144 @@ def fetch_document(
     return document
 
 
+@dataclass(frozen=True)
+class RegistryFilter:
+    """Фильтры реестра (PRD §6.15). Пустые не применяются."""
+
+    doc_type: str | None = None
+    statuses: Sequence[str] | None = None
+    source: str | None = None
+    date_from: date | None = None
+    date_to: date | None = None
+    counterparty: str | None = None
+    q: str | None = None
+    has_warnings: bool | None = None
+    ids: Sequence[int] | None = None
+
+
+_BIN = re.compile(r"\d{12}")
+
+# Сортировка реестра: ключ параметра sort без знака минус -> колонка.
+SORT_COLUMNS = {"date": "d.doc_date", "uploaded_at": "d.created_at", "total": "d.total"}
+
+
+def _like(text: str) -> str:
+    """Шаблон ILIKE для подстроки: %, _ и \\ в тексте ищутся как обычные символы."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _registry_where(
+    user_id: int, filters: RegistryFilter, with_statuses: bool = True
+) -> tuple[str, list[Any]]:
+    clauses = ["d.user_id = %s"]
+    params: list[Any] = [user_id]
+
+    if filters.doc_type is not None:
+        clauses.append("d.type = %s")
+        params.append(filters.doc_type)
+    if with_statuses and filters.statuses:
+        clauses.append("d.status = ANY(%s)")
+        params.append(list(filters.statuses))
+    if filters.source is not None:
+        clauses.append("d.source = %s")
+        params.append(filters.source)
+    if filters.date_from is not None:
+        clauses.append("d.doc_date >= %s")
+        params.append(filters.date_from)
+    if filters.date_to is not None:
+        clauses.append("d.doc_date <= %s")
+        params.append(filters.date_to)
+    if filters.counterparty:
+        # 12 цифр это БИН/ИИН и он ищется точно, иначе это часть наименования.
+        if _BIN.fullmatch(filters.counterparty):
+            clauses.append("d.counterparty_bin = %s")
+            params.append(filters.counterparty)
+        else:
+            clauses.append("d.counterparty_name ILIKE %s")
+            params.append(_like(filters.counterparty))
+    if filters.q:
+        # Объединение отдельных запросов, а не OR по полям: у каждого поля свой триграммный
+        # индекс, и планировщик берёт его только в запросе по одному полю. Подзапрос
+        # считается один раз, а не для каждого документа, как было бы с EXISTS.
+        clauses.append(
+            """d.id IN (
+                SELECT id FROM documents WHERE user_id = %s AND doc_number ILIKE %s
+                UNION SELECT id FROM documents
+                      WHERE user_id = %s AND counterparty_name ILIKE %s
+                UNION SELECT id FROM documents
+                      WHERE user_id = %s AND counterparty_bin ILIKE %s
+                UNION SELECT l.document_id FROM document_lines l
+                      JOIN documents x ON x.id = l.document_id
+                      WHERE x.user_id = %s AND l.name ILIKE %s)"""
+        )
+        pattern = _like(filters.q)
+        for _ in range(4):
+            params += [user_id, pattern]
+    if filters.has_warnings is not None:
+        clauses.append(
+            "d.warnings_count > 0" if filters.has_warnings else "d.warnings_count = 0"
+        )
+    if filters.ids is not None:
+        clauses.append("d.id = ANY(%s)")
+        params.append(list(filters.ids))
+
+    return " AND ".join(clauses), params
+
+
 def fetch_documents(
     conn: psycopg.Connection,
     user_id: int,
-    doc_type: str | None,
+    filters: RegistryFilter,
+    sort: str,
     limit: int,
     offset: int,
 ) -> DocumentListOut:
+    """Страница реестра. Строки документов читаются вторым запросом на всю страницу.
+    sort: date, uploaded_at или total, с «-» в начале для убывания."""
+    column = SORT_COLUMNS[sort.lstrip("-")]
+    direction = "DESC" if sort.startswith("-") else "ASC"
+
+    where, params = _registry_where(user_id, filters)
+    verified_where, verified_params = _registry_where(
+        user_id, filters, with_statuses=False
+    )
+
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             f"""
             SELECT {_DOCUMENT_COLUMNS}
-            FROM documents
-            WHERE user_id = %s
-            AND (%s::text IS NULL OR type = %s)
-            ORDER BY created_at DESC, id DESC
+            FROM documents d
+            WHERE {where}
+            ORDER BY {column} {direction} NULLS LAST, d.id {direction}
             LIMIT %s OFFSET %s
             """,
-            (user_id, doc_type, doc_type, limit, offset),
+            [*params, limit, offset],
         )
 
         rows = cur.fetchall()
         documents = _documents_out(cur, rows)
 
+        cur.execute(f"SELECT count(*) AS n FROM documents d WHERE {where}", params)
+        total_count = cur.fetchone()
+
         cur.execute(
-            """
-            SELECT count(*) AS total_count
-            FROM documents
-            WHERE user_id = %s
-            AND (%s::text IS NULL OR type = %s)
+            f"""
+            SELECT count(*) AS n FROM documents d
+            WHERE {verified_where} AND d.status = 'verified'
             """,
-            (user_id, doc_type, doc_type),
+            verified_params,
         )
+        verified_count = cur.fetchone()
 
-        counted = cur.fetchone()
-
-    if counted is None:
+    if total_count is None or verified_count is None:
         raise RuntimeError("count не вернул строку")
 
-    return DocumentListOut(items=documents, total_count=counted["total_count"])
+    return DocumentListOut(
+        items=documents,
+        total_count=total_count["n"],
+        verified_count=verified_count["n"],
+    )
 
 
 def save_audit(

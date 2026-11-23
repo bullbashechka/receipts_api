@@ -161,6 +161,18 @@ class PageOut(BaseModel):
     warnings: list[str]
 
 
+class RegistryOut(BaseModel):
+    """Колонки реестра одинаковые для чека и З-2 (PRD §6.15): номер, дата, контрагент (у
+    чека продавец, у З-2 организация), БИН/ИИН и суммы."""
+
+    doc_number: str | None
+    doc_date: date | None
+    counterparty_name: str | None
+    counterparty_bin: str | None
+    total: Decimal | None
+    vat_total: Decimal | None
+
+
 class DocumentOut(BaseModel):
     id: int
     type: str
@@ -171,6 +183,7 @@ class DocumentOut(BaseModel):
     updated_at: datetime
     confirmed_at: datetime | None
     warnings_count: int
+    registry: RegistryOut
     fields: dict[str, FieldValueOut]
     lines: list[LineOut]
     checks: list[CheckOut] = Field(default_factory=list)
@@ -208,6 +221,9 @@ class DocumentOut(BaseModel):
 class DocumentListOut(BaseModel):
     items: list[DocumentOut]
     total_count: int
+    # Сколько документов попало бы в Excel с теми же фильтрами, кроме статуса: только
+    # проверенные (PRD §6.16). Для подписи кнопки «Реестр в Excel».
+    verified_count: int
 
 
 class AuditEntryOut(BaseModel):
