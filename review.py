@@ -1,11 +1,12 @@
-"""Проверка документа после изменения: единственное место, где SQL встречается с проверками
-(задача 2.3).
+"""Проверка и подтверждение документа: единственное место, где SQL встречается с проверками
+(задачи 2.3 и 2.4).
 
 recheck_document читает документ, запускает проверки (checks.py) и записывает результат
 и число замечаний. Вызывается в той же транзакции, что и изменение документа, поэтому
 откат убирает и то, и другое. Версию документа проверки не поднимают: это не правка.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -15,7 +16,9 @@ from checks import (
     FAILED,
     CheckContext,
     CheckResult,
+    Missing,
     count_doubtful,
+    missing_required,
     run_checks,
     snapshot_of,
 )
@@ -27,7 +30,9 @@ from db import (
     fetch_vat_rates,
     lock_document,
     replace_checks,
+    save_audit,
     save_derived,
+    transition_status,
 )
 from derive import derive
 from documents import HEADER_MODELS, Status, registry_columns
@@ -37,10 +42,29 @@ from documents import HEADER_MODELS, Status, registry_columns
 class CheckRun:
     results: list[CheckResult]
     warnings_count: int
+    missing: list[Missing]
 
     @property
     def failed(self) -> list[CheckResult]:
         return [result for result in self.results if result.result == FAILED]
+
+
+class MissingFieldsError(Exception):
+    """Не заполнены обязательные поля: документ нельзя подтвердить (422)."""
+
+    def __init__(self, missing: list[Missing]) -> None:
+        super().__init__(f"не заполнено обязательных полей: {len(missing)}")
+        self.missing = missing
+
+
+class WarningsNotAcknowledgedError(Exception):
+    """Есть замечания, которые пользователь не принял: документ нельзя подтвердить (409).
+    failed это все непройденные проверки сейчас, а не только непринятые: диалог в
+    интерфейсе строится заново по свежему списку."""
+
+    def __init__(self, failed: list[CheckResult]) -> None:
+        super().__init__(f"непройденных проверок: {len(failed)}")
+        self.failed = failed
 
 
 def recheck_document(
@@ -89,7 +113,56 @@ def recheck_document(
         warnings_count=warnings_count,
     )
 
-    return CheckRun(results=results, warnings_count=warnings_count)
+    return CheckRun(
+        results=results,
+        warnings_count=warnings_count,
+        missing=missing_required(snapshot),
+    )
+
+
+def verify_document(
+    conn: psycopg.Connection,
+    document_id: int,
+    user_id: int,
+    acknowledged: Collection[str],
+) -> None:
+    """Подтверждает документ «на проверке» (PRD §6.12). Вызывается под блокировкой
+    lock_document и после проверки версии и статуса.
+
+    Проверки запускаются заново: пользователь подтверждает то, что сервер видит сейчас.
+    MissingFieldsError: не заполнены обязательные поля. WarningsNotAcknowledgedError: есть
+    непройденная проверка, которую пользователь не принял. Поломка идёт исключением, чтобы
+    при создании документа сразу подтверждённым откатилось и само создание."""
+    run = recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+
+    if run is None:
+        raise RuntimeError("документ нельзя подтвердить: нет типа или не на проверке")
+    if run.missing:
+        raise MissingFieldsError(run.missing)
+
+    failed = run.failed
+    if any(result.code not in acknowledged for result in failed):
+        raise WarningsNotAcknowledgedError(failed)
+
+    transition_status(
+        conn=conn,
+        document_id=document_id,
+        user_id=user_id,
+        to_status=Status.VERIFIED,
+        from_statuses=[Status.NEEDS_REVIEW],
+    )
+
+    save_audit(
+        conn=conn,
+        owner_id=user_id,
+        action="confirmed",
+        document_id=document_id,
+        details={
+            "acknowledged_warnings": [
+                {"code": result.code, "message": result.message} for result in failed
+            ]
+        },
+    )
 
 
 def recheck_waiting_documents(conn: psycopg.Connection) -> int:

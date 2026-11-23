@@ -251,6 +251,9 @@ def test_register_same_mail(client: TestClient, payload):
         pytest.param("DELETE", "/documents/1", None, id="delete_document"),
         pytest.param("PATCH", "/documents/1", {"version": 1}, id="patch_document"),
         pytest.param("POST", "/documents/1/unconfirm", None, id="unconfirm_document"),
+        pytest.param(
+            "POST", "/documents/1/confirm", {"version": 1}, id="confirm_document"
+        ),
     ],
 )
 def test_no_token(client: TestClient, method, path, body):

@@ -101,20 +101,35 @@ class ReceiptIn(BaseModel):
 # Документы вводятся и читаются через модели ниже.
 
 
-class ReceiptDocumentIn(BaseModel):
+class _DocumentIn(BaseModel):
+    """Общее для ввода документа: подтверждение сразу при создании (PRD §6.13)."""
+
     model_config = ConfigDict(extra="forbid")
 
+    confirm: bool = False
+    acknowledged_warnings: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ReceiptDocumentIn(_DocumentIn):
     type: Literal["receipt"]
     fields: ReceiptFields = Field(default_factory=ReceiptFields)
     lines: list[ReceiptLine] = Field(default_factory=list, max_length=500)
 
 
-class Z2DocumentIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class Z2DocumentIn(_DocumentIn):
     type: Literal["z2"]
     fields: Z2Fields = Field(default_factory=Z2Fields)
     lines: list[Z2Line] = Field(default_factory=list, max_length=500)
+
+
+class ConfirmIn(BaseModel):
+    """Тело POST /documents/{id}/confirm. acknowledged_warnings это коды замечаний, которые
+    пользователь видел в диалоге и принял (отклонение от PRD §6.12, где был флаг)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    acknowledged_warnings: list[str] = Field(default_factory=list, max_length=50)
 
 
 DocumentIn = Annotated[ReceiptDocumentIn | Z2DocumentIn, Field(discriminator="type")]

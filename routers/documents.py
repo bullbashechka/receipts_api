@@ -4,7 +4,7 @@
 иначе «stats» будет принят за номер документа.
 """
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -26,6 +26,7 @@ from db import (
 )
 from deps import get_current_user_id, pool
 from documents import (
+    HEADER_MODELS,
     STALE_VERSION_MESSAGE,
     DocumentNotFoundError,
     PatchError,
@@ -41,13 +42,20 @@ from documents import (
 from logging_setup import bind_log_context
 from models import (
     AuditEntryOut,
+    ConfirmIn,
     DocumentIn,
     DocumentListOut,
     DocumentOut,
     DocumentPatch,
     Stat,
 )
-from review import recheck_dependents, recheck_document
+from review import (
+    MissingFieldsError,
+    WarningsNotAcknowledgedError,
+    recheck_dependents,
+    recheck_document,
+    verify_document,
+)
 
 router = APIRouter()
 
@@ -67,6 +75,31 @@ def foreign_key_error(error: psycopg.errors.ForeignKeyViolation) -> HTTPExceptio
             )
 
     raise error
+
+
+def missing_fields_error(error: MissingFieldsError) -> RequestValidationError:
+    """422 со списком незаполненных обязательных полей: loc называет поле."""
+    return RequestValidationError(
+        [
+            {
+                "type": "missing",
+                "loc": missing.location,
+                "msg": f"Поле обязательно для подтверждения: {missing.label}",
+            }
+            for missing in error.missing
+        ]
+    )
+
+
+def warnings_detail(error: WarningsNotAcknowledgedError) -> dict[str, Any]:
+    """Тело 409: все непройденные проверки сейчас, чтобы диалог в интерфейсе собрался заново."""
+    return {
+        "message": "Есть непринятые замечания: проверьте и подтвердите с замечаниями",
+        "warnings": [
+            {"code": result.code, "message": result.message, "fields": result.fields}
+            for result in error.failed
+        ],
+    }
 
 
 @router.post(
@@ -111,8 +144,22 @@ def create_document(
             details={"source": "manual"},
         )
 
-        recheck_document(conn=conn, document_id=document_id, user_id=user_id)
-        recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
+        # Новый документ самый поздний, поэтому пересчитывать за ним некого. Если подтверждение
+        # нарушает правила, исключение откатывает транзакцию вместе с самим документом.
+        try:
+            if payload.confirm:
+                verify_document(
+                    conn=conn,
+                    document_id=document_id,
+                    user_id=user_id,
+                    acknowledged=payload.acknowledged_warnings,
+                )
+            else:
+                recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+        except MissingFieldsError as e:
+            raise missing_fields_error(e) from None
+        except WarningsNotAcknowledgedError as e:
+            raise HTTPException(status_code=409, detail=warnings_detail(e)) from None
 
         created = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
 
@@ -321,6 +368,73 @@ def remove_document(
 
 
 @router.post(
+    "/documents/{document_id}/confirm",
+    responses={
+        404: {"description": "документ не найден"},
+        409: {
+            "description": "документ изменён в другом окне, недоступен для подтверждения "
+            "или есть непринятые замечания (detail.warnings)"
+        },
+        422: {"description": "не заполнены обязательные поля или нет типа документа"},
+    },
+)
+def confirm_document(
+    document_id: int,
+    body: ConfirmIn,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    blocked: dict[str, Any] | None = None
+    document: DocumentOut | None = None
+
+    with pool.connection() as conn:
+        state = lock_document(conn=conn, document_id=document_id, user_id=user_id)
+
+        if state is None:
+            raise HTTPException(status_code=404, detail="документ не найден")
+
+        bind_log_context(document_id=document_id)
+
+        if body.version != state.version:
+            raise HTTPException(status_code=409, detail=STALE_VERSION_MESSAGE)
+
+        if state.status != Status.NEEDS_REVIEW:
+            raise HTTPException(
+                status_code=409, detail=unavailable_in_status(state.status)
+            )
+
+        if state.type not in HEADER_MODELS:
+            raise RequestValidationError(
+                [{"type": "missing", "loc": ("type",), "msg": "Выберите тип документа"}]
+            )
+
+        try:
+            verify_document(
+                conn=conn,
+                document_id=document_id,
+                user_id=user_id,
+                acknowledged=body.acknowledged_warnings,
+            )
+        except MissingFieldsError as e:
+            raise missing_fields_error(e) from None
+        except WarningsNotAcknowledgedError as e:
+            # Свежие результаты проверок уже записаны: транзакцию завершаем без ошибки,
+            # а 409 отвечаем после, чтобы они не откатились.
+            blocked = warnings_detail(e)
+        else:
+            document = fetch_document(
+                conn=conn, document_id=document_id, user_id=user_id
+            )
+
+    if blocked is not None:
+        raise HTTPException(status_code=409, detail=blocked)
+
+    if document is None:
+        raise RuntimeError("документ не найден сразу после подтверждения")
+
+    return document
+
+
+@router.post(
     "/documents/{document_id}/unconfirm",
     responses={
         404: {"description": "документ не найден"},
@@ -354,6 +468,9 @@ def unconfirm_document(
             action="unconfirmed",
             document_id=document_id,
         )
+
+        # Проверки подтверждённого документа были заморожены: заново считаем по данным сейчас.
+        recheck_document(conn=conn, document_id=document_id, user_id=user_id)
 
         document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
 
