@@ -2,13 +2,13 @@
 
 # Receipts API
 
-A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Every document goes through automatic checks (arithmetic, VAT, BIN, duplicates), a person confirms it, and verified documents can be searched in a registry and exported to Excel. Recognition from a photo is coming in later stages (see Plans): the service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`.
+A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Every document goes through automatic checks (arithmetic, VAT, BIN, duplicates), a person confirms it, and verified documents can be searched in a registry and exported to Excel. You can also upload photos, scans and PDFs of documents: they are stored, queued and picked up by a background worker (see "Uploading files" in the examples). Reading the fields from the picture is coming in the next stage (see Plans): the service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`.
 
 Every user sees only their own documents. You sign in with email and password, and after that requests carry a JWT.
 
 ## Stack
 
-Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), Docker, pytest, pip-tools (dependency lock files).
+Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), Docker, pytest, pip-tools (dependency lock files).
 
 ## Running it
 
@@ -28,13 +28,15 @@ The passwords are inserted into connection addresses, so use letters and digits 
 
 `APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. `OPENAI_API_KEY` isn't used at this stage: parsing receipt text was removed, and recognition comes later.
 
+Uploaded files go to MinIO. Set `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in `.env` (any values, the password at least 8 characters). Compose gives the app the same pair, and for a run without Docker put the same values into `S3_ACCESS_KEY` and `S3_SECRET_KEY`. The bucket (`S3_BUCKET`) is created on the first start. `WORKER_CONCURRENCY` (2 by default) is how many documents one worker processes at the same time.
+
 Then start everything in Docker:
 
 ```bash
 docker compose up -d --build
 ```
 
-Compose starts the API on port 8000, the main database on 5432, the test database on 5433, Redis on 6379 and a separate Redis for tests on 6380. The databases and both Redis instances listen on `127.0.0.1` only, so nobody on the local network can reach them. Redis runs with a password and keeps its data in a volume. The test database lives in memory and is empty after every restart. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
+Compose starts the API on port 8000, the main database on 5432, the test database on 5433, Redis on 6379, a separate Redis for tests on 6380, MinIO on 9000 (its admin console is on 9001), a separate MinIO for tests on 9002 and two replicas of `worker`, the background processor of the queue. The databases, both Redis instances and both MinIO instances listen on `127.0.0.1` only, so nobody on the local network can reach them. Redis runs with a password and keeps its data in a volume. The test database lives in memory and is empty after every restart. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
 
 Postgres sets its password when the database is first created, and changing `POSTGRES_PASSWORD` later doesn't change it. If you ran the project before this setting existed, recreate the database with `docker compose down -v`. That deletes its data.
 
@@ -45,12 +47,14 @@ For development with auto-reload, run only the database and Redis in Docker and 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-docker compose up -d db cache_redis
+docker compose up -d db cache_redis minio
 alembic upgrade head
 fastapi dev api.py
+# in a second terminal:
+python worker.py
 ```
 
-In this mode the app takes the addresses from `.env`.
+In this mode the app takes the addresses from `.env`. Without `python worker.py` uploaded documents stay in the status "uploaded".
 
 ## Authentication
 
@@ -128,6 +132,7 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | POST | /auth/logout | Sign out, revokes the refresh token | no |
 | GET | /me | Current user | yes |
 | POST | /documents | Enter a receipt or a Z-2 delivery note by hand | yes |
+| POST | /documents/upload | Upload 1 to 20 files (JPG, PNG, HEIC, PDF): each becomes a document and is queued | yes |
 | GET | /documents | Registry: your documents with filters, search and sorting, paginated | yes |
 | GET | /documents/stats | Your spending by category over a period | yes |
 | GET | /documents/{id} | One of your documents: fields, lines, confidence and source of every value | yes |
@@ -135,6 +140,11 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | DELETE | /documents/{id} | Delete one of your documents, returns 204 with no body | yes |
 | POST | /documents/{id}/confirm | Confirm a document and accept its warnings | yes |
 | POST | /documents/{id}/unconfirm | Return a verified document to review | yes |
+| POST | /documents/{id}/type | Choose the type (`receipt` or `z2`) of a document that needs review or failed | yes |
+| POST | /documents/{id}/reprocess | Recognise again: clears the fields and queues the document | yes |
+| POST | /documents/{id}/manual | Open a document whose processing failed for manual entry | yes |
+| GET | /documents/{id}/file | Download the original file | yes |
+| GET | /documents/{id}/pages/{n}/image | A page as PNG, `variant=original` or `processed` | yes |
 | GET | /documents/{id}/export.xlsx | Download a verified document as Excel | yes |
 | GET | /exports/registry.xlsx | Download the registry of verified documents as Excel | yes |
 | GET | /documents/{id}/audit | Who changed what in a document, and when | yes |
@@ -149,7 +159,9 @@ Response codes:
 - 401: no token, a broken or expired token, a refresh token that is unknown, already used or expired, wrong email or password at sign-in, or the token's user no longer exists;
 - 404: the document doesn't exist or belongs to someone else;
 - 409: the email is already registered, or a category with that name already exists; the document was changed in another window (an old `version`); the action isn't available in the document's current status; a document can't be confirmed until its warnings are accepted (the list is in `detail.warnings`);
-- 422: the data failed validation (an amount with more than two decimals or above the limit, a quantity of zero or with more than three decimals, a BIN that isn't twelve digits, an impossible date, a field that belongs to the other document type, a category in a Z-2 line, more than 500 lines), or the period bounds have no time zone or the end comes before the start, or required fields aren't filled in at confirmation, or there are no verified documents to export to Excel or more than 5000 of them.
+- 413: the body of an upload is too large;
+- 422: the data failed validation (an amount with more than two decimals or above the limit, a quantity of zero or with more than three decimals, a BIN that isn't twelve digits, an impossible date, a field that belongs to the other document type, a category in a Z-2 line, more than 500 lines), or the period bounds have no time zone or the end comes before the start, or required fields aren't filled in at confirmation, or there are no verified documents to export to Excel or more than 5000 of them, or an upload has no files or more than twenty;
+- 503: the file storage is down and an upload had no accepted file (the header `Retry-After: 30`), or a file can't be read from it.
 
 ## Examples
 
@@ -413,14 +425,31 @@ GET /vat-rates
 
 `valid_from` and `valid_to` are included in the period, and an empty one means no limit. Five rates are added by a migration: 12% until 31.12.2025, 16% and 5% from 01.01.2026, 0% and "no VAT".
 
+Uploading files. `files` is a multipart field with one to twenty files (JPG, PNG, HEIC or PDF, up to 10 MB each; a PDF up to 10 pages and not password protected; an image up to 50 megapixels). The format is read from the content, not from the name. The answer is `202` with a result for every file, in the order they were sent: `created`, `duplicate` (the same file was uploaded before, and the existing `document_id` comes back with its `document_status`) or `rejected` with the reason in `error`. If the storage is down and no file was accepted, the answer is `503` with `Retry-After: 30` and the same list. An accepted file becomes a document with the status "uploaded" and the type `unknown`. The worker decodes its pages and moves it to "needs review". Reading the fields from the picture is the next stage, so for now you choose the type and fill the fields in yourself.
+
+```bash
+curl -X POST http://127.0.0.1:8000/documents/upload \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "files=@receipt.jpg" -F "files=@invoice.pdf"
+```
+
+```json
+[
+  {"filename": "receipt.jpg", "result": "created", "document_id": 42, "document_status": null, "error": null},
+  {"filename": "invoice.pdf", "result": "rejected", "document_id": null, "document_status": null, "error": "PDF содержит больше 10 страниц"}
+]
+```
+
+What you can do with such a document. `POST /documents/{id}/type` with `{"version": 3, "type": "receipt"}` chooses the type; anything already filled in under the old type is replaced by empty fields. `POST /documents/{id}/reprocess` with `{"version": 3}` clears the fields and sends the document through the worker again; a type you chose stays, a type the system chose is forgotten. `POST /documents/{id}/manual` with `{"version": 3}` opens a document whose processing failed for manual entry. Each of them answers 409 for an old `version` or a wrong status. The original is at `GET /documents/{id}/file`, a page at `GET /documents/{id}/pages/1/image?variant=original`. A document entered by hand has no file, so `reprocess`, `file` and the images answer 409 or 404 for it.
+
 ## Data schema
 
 Nine tables:
 
 - `users`: email (unique regardless of letter case), password hash, registration time;
-- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, later `web` and `telegram`), a version for edits, all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
+- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, `web`, later `telegram`), a version for edits, the uploaded file (name, format, SHA-256, number of pages), the number of the recognition run, who chose the type (`type_source`) and the reason of a processing error, all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
 - `document_lines`: the lines of both types in one table, with the confidence and source of every value;
-- `document_pages`: the pages of the source file, empty for now;
+- `document_pages`: one row per page of an uploaded file with the storage key of its image; written by the worker;
 - `document_checks`: the results of the checks, one row per check of a document (`details` holds the numbers of similar documents for `DUPLICATE`);
 - `document_audit`: the journal of changes;
 - `vat_rates`: the VAT rates and the dates they apply;
@@ -493,6 +522,20 @@ The category list is filled by a migration: sixteen categories, enough for an or
 
 **Only the new document sees a duplicate.** The later document gets the warning and the original stays clean. If the original is deleted, or an edit stops two documents from looking alike, the warning goes away: deleting and editing recheck the documents that pointed to them. Locks are taken in ascending order of document number, so two simultaneous saves never wait for each other.
 
+**A document appears only after its file is stored.** At intake the format is read from the signature of the content (not from the name or `Content-Type`), and the size, the number of PDF pages, encryption and the size of an image come from headers only, so the API process never decodes a picture. The original goes to storage first. Then the document row and the journal entry are inserted in one transaction, and only after the commit the job goes to the queue. So there is never a document without a file, and the worker never looks for a row that isn't committed yet. Two simultaneous uploads of one file are settled by the unique index on the owner and the SHA-256: one document is created, the loser removes its object.
+
+**A damaged picture is found by the worker.** A photo cut off in transit has an intact header, so it passes intake. The worker finds the damage when it decodes the file, and the document becomes a processing error with the reason "Файл повреждён". Untrusted files are decoded only in the worker, never in the API.
+
+**The queue holds links, the database holds the truth.** The queue is a Redis Stream with a consumer group; retries wait in a sorted set until their time comes. Losing Redis loses no document: every minute a task puts documents that stayed "uploaded" for more than two minutes back into the queue, so after a flush all of them are processed. A job delivered twice does no harm, because a document is taken by a conditional `UPDATE` ("uploaded" to "recognising").
+
+**A worker writes a result only with its lease.** Taking a document sets a random lease on it, and the result is written only if the lease is still the same. If the document was deleted meanwhile, or taken from a stuck worker by the return task, the late result is dropped and the pages it already wrote are cleaned up. A job is acknowledged only after the result is saved; an unacknowledged one is taken over by another worker after five minutes. A document that nobody has touched for ten minutes while "recognising" goes back to the queue. A document taken more than six times without ever finishing is given up on, so one bad file can't kill workers forever.
+
+**Retries follow a table.** When the storage or the database fails, the document returns to the queue with a delay of 10, 20, 40, 80 and 160 seconds (plus or minus 20%), and after the sixth attempt it becomes a processing error whose text says what to press. Deleting a document is allowed in any status, including while it is processed.
+
+**Periodic tasks don't run twice.** Each one takes a PostgreSQL advisory lock for its transaction, so a second worker skips the run. Once a day expired refresh tokens and storage objects older than 24 hours that belong to no document (leftovers of interrupted uploads) are deleted.
+
+**A type chosen by a person is kept.** Without a recognised text the document has no type, so the person chooses it, and it is stored as chosen by the user. "Recognise again" clears the fields and edits but keeps that type, because a type the system got wrong once it would likely get wrong again.
+
 **What isn't supported yet.** A return receipt looks like an ordinary one, so its amount would be added to the spending instead of subtracted: refunds aren't supported. Comparison with the QR code (`QR_MATCH`) and the PRD rule that a field in a failed check gets a confidence of 0.4 arrive with recognition: for manually entered documents every value has a confidence of 1.0, and the checks themselves show the warnings.
 
 ## Logs
@@ -539,14 +582,14 @@ To have it run on its own, enable the hook once in your clone: `git config core.
 ## Tests
 
 ```bash
-docker compose up -d test_db test_redis
+docker compose up -d test_db test_redis test_minio
 pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. The tests can be started from any directory. A full run takes about a minute.
+The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380, the test MinIO on 9002) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. The tests can be started from any directory. A full run takes about a minute.
 
-Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD` and `REDIS_PASSWORD` to be set there.
+Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` to be set there.
 
 Almost all tests are integration tests: real HTTP requests through `TestClient` against real Postgres and Redis. A rule of a schema is checked through the endpoint that uses it, not by a separate unit test. There are only a few unit tests, for logic that can't be reached through the API (secret masking, the table of status transitions, picking the VAT rate on a date, parsing money, BINs and numbers in words). The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_document_checks.py`, `test_document_confirm.py`, `test_documents_registry.py`, `test_exports.py`, `test_vat_rates.py`, `test_system.py`) plus `test_amounts.py` and `test_words.py` (money, BIN, numbers in words), `test_config.py` and `test_logging.py`.
 
@@ -562,6 +605,10 @@ What's covered:
 - the registry: every filter and sort, case-insensitive search and search with wildcards, the last day of a period and other users' documents;
 - Excel: the file opens again, numbers, dates and formats, the file name and `filename*`, only verified documents, the summary sheet, formula protection, and 422 instead of an empty or too large file;
 - that `llm.py` and `cache.py` aren't connected to any route now and have no tests: stage 4 rewrites them together with recognition;
+- uploading: each format, the format taken from the content and not the name, every error text, the limits (10 MB, 10 pages, 20 files, 50 megapixels), duplicates (also in one request, from two users, after a delete and in a simultaneous race), a body that is too large, a down storage (503) and a down Redis (the upload still succeeds);
+- the storage client (retries with the delays of the spec, what counts as unavailable), the queue (one job to one consumer, taking over an unacknowledged job, a flushed Redis, delayed jobs) and original files and page images with their 404 and 503 cases;
+- the worker: the stub processing, a damaged file, a job delivered twice, a document deleted before and during processing, a late result of a taken-over document, the retry delays, giving up after six attempts, the heartbeat and a graceful stop; the periodic tasks (a flushed Redis with ten waiting documents, stuck documents, two workers, orphan objects, expired tokens);
+- choosing a type, recognising again and filling in manually, including a competing confirm and recognise-again of which exactly one wins;
 - registration, sign-in, `/me`, token refresh, single use of a refresh token, an expired refresh token, sign-out, a duplicate email in any letter case, a too long email or password and a too short password;
 - that sign-in runs exactly one argon2 check whether the password is right or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
 - that every protected endpoint returns 401 without a token, and that a token signed with a different key, without `sub`, with a non-numeric `sub` or expired is rejected;
@@ -574,9 +621,10 @@ Before each test the tables and the cache are cleared. Before each test a user i
 ## Plans
 
 - Comparison of a receipt with its QR code (the `QR_MATCH` check is always `skipped` for now).
-- Receiving files (web upload and a Telegram bot) and recognition of a photo or a scan with OCR and a language model.
+- A Telegram bot as a second way to send documents.
+- Recognition of the pictures: preprocessing, OCR and a language model (the worker has a stub for now).
+- Measuring the upload of 20 files of 10 MB against a real MinIO: `scripts/bench_upload.py --confirm` (the server's own work takes about 0.8 s, writing to storage is added on top).
 - A web interface.
-- Scheduled cleanup of expired refresh tokens: an expired token is rejected, but it stays in the table.
 - Rate limiting for sign-in attempts.
 
 ## License

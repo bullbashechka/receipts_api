@@ -395,12 +395,15 @@ class Worker:
         executor.shutdown(wait=False, cancel_futures=True)
 
     def _wait_for_queue(self) -> None:
+        """Ждёт, пока доступны Redis (группа очереди) и хранилище (бакет): без них брать
+        задания рано. Бакет создаёт и api, но worker может подняться раньше него."""
         while not self._stopping.is_set():
             try:
                 job_queue.ensure_group()
+                storage.ensure_bucket()
                 return
-            except redis.RedisError:
-                logger.warning("Redis недоступен, жду")
+            except (redis.RedisError, StorageUnavailableError, ClientError):
+                logger.warning("Redis или хранилище недоступны, жду")
                 self._stopping.wait(2.0)
 
 
