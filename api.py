@@ -4,9 +4,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.concurrency import run_in_threadpool
 
-from cache import close_cache
 from config import LOG_LEVEL
-from deps import llm_client, pool, storage
+from deps import pool, storage
 from logging_setup import setup_logging
 from middleware import BodyLimitMiddleware, RequestContextMiddleware
 from routers import (
@@ -36,8 +35,6 @@ async def lifespan(app: FastAPI):
         # загрузка отвечает 503 (PRD §7.5). Бакет создастся при первой записи.
         logger.warning("хранилище недоступно при запуске")
     yield
-    await llm_client.aclose()
-    await close_cache()
     pool.close()
 
 

@@ -1,48 +1,66 @@
+"""Кэш разбора документа в Redis на 24 часа (PRD §6.7).
+
+Ключ `parse:<тип>:<sha256(текст + категории + ставки НДС + версия промпта + модель)>`: ответ
+модели зависит от всего этого. Кэш общий для пользователей: одинаковый текст при одинаковых
+условиях даёт одинаковый разбор, а в ключе и в значении нет ни пользователя, ни документа.
+Недоступный Redis или испорченная запись разбору не мешают: это просто промах кэша.
+"""
+
 import hashlib
+import json
+import logging
+from collections.abc import Sequence
+from typing import Any
 
-import redis.asyncio
+import redis
 
-from config import REDIS_URL
-from models import ReceiptIn
+from llm import Extraction
 
-redis_client = redis.asyncio.from_url(REDIS_URL)
+logger = logging.getLogger(__name__)
 
-
-async def close_cache() -> None:
-    await redis_client.aclose()
+TTL_SECONDS = 24 * 60 * 60
 
 
-def _cache_key(text: str, categories: dict[str, int]) -> str:
-
-    sorted_categories = sorted(categories.items())
-
-    categories_string = "|".join(
-        [f"{key}: {value}" for key, value in sorted_categories]
+def parse_key(
+    *,
+    doc_type: str,
+    text: str,
+    categories: Sequence[str],
+    vat_codes: Sequence[str],
+    prompt_version: str,
+    model: str,
+) -> str:
+    material = json.dumps(
+        [text, sorted(categories), sorted(vat_codes), prompt_version, model],
+        ensure_ascii=False,
     )
-
-    hashed_key = hashlib.sha256((f"{text}\n{categories_string}").encode()).hexdigest()
-
-    return "parse:" + hashed_key
+    return f"parse:{doc_type}:{hashlib.sha256(material.encode()).hexdigest()}"
 
 
-async def get_cached_parse(text: str, categories: dict[str, int]) -> ReceiptIn | None:
+class ParseCache:
+    def __init__(self, client: Any) -> None:
+        self._client = client
 
-    key = _cache_key(text=text, categories=categories)
+    def get(self, key: str) -> Extraction | None:
+        try:
+            raw = self._client.get(key)
+        except redis.RedisError:
+            logger.warning("кэш разбора недоступен", extra={"stage": "parse_cache"})
+            return None
 
-    result = await redis_client.get(key)
+        if raw is None:
+            return None
 
-    if result is None:
-        return None
+        try:
+            return Extraction.from_json(json.loads(raw))
+        except (ValueError, KeyError, TypeError, IndexError):
+            logger.warning(
+                "запись кэша разбора испорчена", extra={"stage": "parse_cache"}
+            )
+            return None
 
-    return ReceiptIn.model_validate_json(result)
-
-
-async def set_cached_parse(
-    text: str, categories: dict[str, int], receipt: ReceiptIn
-) -> None:
-
-    receipt_json = receipt.model_dump_json()
-
-    key = _cache_key(text=text, categories=categories)
-
-    await redis_client.set(key, receipt_json, ex=86400)
+    def set(self, key: str, extraction: Extraction) -> None:
+        try:
+            self._client.set(key, json.dumps(extraction.to_json()), ex=TTL_SECONDS)
+        except redis.RedisError:
+            logger.warning("кэш разбора недоступен", extra={"stage": "parse_cache"})

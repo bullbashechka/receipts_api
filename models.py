@@ -3,7 +3,6 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import (
-    AwareDatetime,
     BaseModel,
     ConfigDict,
     EmailStr,
@@ -76,29 +75,6 @@ class CategoryIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=100)
-
-
-class ItemIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    name: str = Field(min_length=1, max_length=200)
-    price: Decimal = Field(gt=0)
-    category_id: int | None = Field(default=None, gt=0)
-
-
-class ReceiptIn(BaseModel):
-    """Результат разбора текста чека. Нужен llm.py и cache.py до этапа 4."""
-
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    shop: str | None = Field(default=None, max_length=200)
-    total: Decimal | None = Field(default=None, ge=0)
-    purchased_at: AwareDatetime | None = None
-    items: list[ItemIn] = Field(min_length=1)
-
-
-# ItemIn и ReceiptIn остаются только ради llm.py и cache.py: их заменит этап 4.
-# Документы вводятся и читаются через модели ниже.
 
 
 class _DocumentIn(BaseModel):
@@ -175,6 +151,19 @@ class PageOut(BaseModel):
     page_number: int
     ocr_engine: str | None
     warnings: list[str]
+
+
+class OcrPageOut(BaseModel):
+    page_number: int
+    ocr_engine: str | None
+    text: str
+
+
+class OcrTextOut(BaseModel):
+    """Распознанный текст документа по страницам (PRD §6.5)."""
+
+    ocr_engine: str | None
+    pages: list[OcrPageOut]
 
 
 class RegistryOut(BaseModel):

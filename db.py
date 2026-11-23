@@ -23,6 +23,7 @@ from documents import (
     expand_header,
     expand_line,
 )
+from handwriting import plain_text
 from logging_setup import get_request_id
 from models import (
     AuditEntryOut,
@@ -33,6 +34,8 @@ from models import (
     DocumentState,
     FieldValueOut,
     LineOut,
+    OcrPageOut,
+    OcrTextOut,
     PageOut,
     RegistryOut,
     Stat,
@@ -918,6 +921,8 @@ class ClaimedDocument:
     file_format: str | None
     attempts: int
     lease: str
+    run_number: int
+    page_count: int | None
 
 
 def claim_document(
@@ -938,7 +943,7 @@ def claim_document(
                 confirmed_at = NULL, confirmed_by = NULL
             WHERE id = %s AND status = 'uploaded'
             RETURNING id, user_id, type, type_source, source, file_format, attempts,
-                      processing_lease::text AS lease
+                      processing_lease::text AS lease, run_number, page_count
             """,
             (document_id,),
         )
@@ -966,18 +971,38 @@ def release_for_retry(
         return cur.rowcount == 1
 
 
+@dataclass(frozen=True)
+class RecognizedDocument:
+    """Результат распознавания, который записывается в документ целиком."""
+
+    type: str
+    fields: dict[str, Any]
+    registry: dict[str, Any]
+    lines: Sequence[LineRecord]
+    ocr_engine: str | None
+    parse_mode: str | None
+    recognition: dict[str, Any]
+
+
 def finish_processing(
     conn: psycopg.Connection,
     document_id: int,
     lease: str,
     *,
     failure: str | None,
-    pages: list[tuple[int, str]],
+    pages: list[tuple[int, str]] | None = None,
+    page_count: int | None = None,
+    recognized: RecognizedDocument | None = None,
 ) -> bool:
-    """Записывает итог обработки: «требует проверки» со страницами или «ошибка обработки»
-    с причиной. Работает только с меткой захвата: если документ удалили или забрал другой
-    обработчик, ничего не пишется и возвращается False."""
+    """Записывает итог обработки: «требует проверки» (с распознанными полями, если они есть)
+    или «ошибка обработки» с причиной. Работает только с меткой захвата: если документ удалили
+    или забрал другой обработчик, ничего не пишется и возвращается False.
+
+    pages=None оставляет страницы как есть: конвейер записывает их по мере работы
+    (save_page). Список страниц задаёт их целиком (заглушка этапа 3 и тесты)."""
     status = "failed" if failure else "needs_review"
+    if pages is not None:
+        page_count = len(pages)
 
     with conn.cursor() as cur:
         cur.execute(
@@ -988,27 +1013,186 @@ def finish_processing(
                 page_count = CASE WHEN %s::int > 0 THEN %s::int ELSE page_count END
             WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
             """,
-            (status, failure, len(pages), len(pages), document_id, lease),
+            (status, failure, page_count, page_count, document_id, lease),
         )
 
         if cur.rowcount != 1:
             return False
 
-        cur.execute(
-            "DELETE FROM document_pages WHERE document_id = %s AND page_number > %s",
-            (document_id, len(pages)),
-        )
-        cur.executemany(
-            """
-            INSERT INTO document_pages (document_id, page_number, original_key)
-            VALUES (%s, %s, %s)
-            ON CONFLICT (document_id, page_number)
-            DO UPDATE SET original_key = EXCLUDED.original_key
-            """,
-            [(document_id, number, key) for number, key in pages],
-        )
+        if recognized is not None:
+            cur.execute(
+                """
+                UPDATE documents
+                SET type = %s, fields = %s, doc_number = %s, doc_date = %s,
+                    issued_at = %s, counterparty_name = %s, counterparty_bin = %s,
+                    fiscal_sign = %s, total = %s, vat_total = %s, ocr_engine = %s,
+                    parse_mode = %s, recognition = %s
+                WHERE id = %s
+                """,
+                (
+                    recognized.type,
+                    Jsonb(recognized.fields),
+                    recognized.registry["doc_number"],
+                    recognized.registry["doc_date"],
+                    recognized.registry["issued_at"],
+                    recognized.registry["counterparty_name"],
+                    recognized.registry["counterparty_bin"],
+                    recognized.registry["fiscal_sign"],
+                    recognized.registry["total"],
+                    recognized.registry["vat_total"],
+                    recognized.ocr_engine,
+                    recognized.parse_mode,
+                    Jsonb(recognized.recognition),
+                    document_id,
+                ),
+            )
+            cur.execute(
+                "DELETE FROM document_lines WHERE document_id = %s", (document_id,)
+            )
+            cur.executemany(
+                _INSERT_LINE,
+                [
+                    (
+                        document_id,
+                        position,
+                        *(line.columns[column] for column in LINE_COLUMNS),
+                        Jsonb(line.confidence),
+                        Jsonb(line.sources),
+                    )
+                    for position, line in enumerate(recognized.lines, start=1)
+                ],
+            )
+
+        if pages is not None:
+            cur.execute(
+                "DELETE FROM document_pages WHERE document_id = %s AND page_number > %s",
+                (document_id, len(pages)),
+            )
+            cur.executemany(
+                """
+                INSERT INTO document_pages (document_id, page_number, original_key)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (document_id, page_number)
+                DO UPDATE SET original_key = EXCLUDED.original_key
+                """,
+                [(document_id, number, key) for number, key in pages],
+            )
 
     return True
+
+
+# --- промежуточные результаты конвейера (PRD §7.1): все записи только с меткой захвата ---
+
+
+@dataclass(frozen=True)
+class PageState:
+    number: int
+    original_key: str | None
+    processed_key: str | None
+    ocr_text: str | None
+    ocr_engine: str | None
+    warnings: list[str]
+
+
+def fetch_page_states(conn: psycopg.Connection, document_id: int) -> list[PageState]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT page_number AS number, original_key, processed_key, ocr_text,
+                   ocr_engine, warnings
+            FROM document_pages WHERE document_id = %s ORDER BY page_number
+            """,
+            (document_id,),
+        )
+        return [PageState(**row) for row in cur.fetchall()]
+
+
+def save_page(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    number: int,
+    original_key: str,
+    processed_key: str,
+    warnings: list[str],
+) -> bool:
+    """Страница записана в хранилище: сохраняет ключи и предупреждения о качестве. Уже
+    распознанный текст страницы не трогает. False, если документ уже не за этим обработчиком."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO document_pages
+                (document_id, page_number, original_key, processed_key, warnings)
+            SELECT id, %s, %s, %s, %s FROM documents
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            ON CONFLICT (document_id, page_number) DO UPDATE
+            SET original_key = EXCLUDED.original_key,
+                processed_key = EXCLUDED.processed_key,
+                warnings = EXCLUDED.warnings
+            """,
+            (number, original_key, processed_key, Jsonb(warnings), document_id, lease),
+        )
+        return cur.rowcount == 1
+
+
+def save_page_text(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    number: int,
+    text: str,
+    engine: str,
+) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE document_pages AS page
+            SET ocr_text = %s, ocr_engine = %s
+            FROM documents AS doc
+            WHERE page.document_id = doc.id AND page.page_number = %s
+              AND doc.id = %s AND doc.processing_lease = %s::uuid
+              AND doc.status = 'processing'
+            """,
+            (text, engine, number, document_id, lease),
+        )
+        return cur.rowcount == 1
+
+
+def fetch_stage_results(
+    conn: psycopg.Connection, document_id: int, run_number: int
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT stage, result FROM document_stage_results "
+            "WHERE document_id = %s AND run_number = %s",
+            (document_id, run_number),
+        )
+        return {stage: result for stage, result in cur.fetchall()}
+
+
+def save_stage_result(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    run_number: int,
+    stage: str,
+    result: Any,
+) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO document_stage_results (document_id, run_number, stage, result)
+            SELECT id, %s, %s, %s FROM documents
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            ON CONFLICT (document_id, run_number, stage)
+            DO UPDATE SET result = EXCLUDED.result, created_at = now()
+            """,
+            (run_number, stage, Jsonb(result), document_id, lease),
+        )
+        return cur.rowcount == 1
 
 
 def touch_documents(conn: psycopg.Connection, leases: list[str]) -> None:
@@ -1202,6 +1386,34 @@ def fetch_page_key(
         row = cur.fetchone()
 
     return None if row is None else row[0]
+
+
+def fetch_ocr_text(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> OcrTextOut | None:
+    """Распознанный текст страниц документа владельца. None, если документа нет."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT ocr_engine FROM documents WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        )
+        document = cur.fetchone()
+        if document is None:
+            return None
+
+        cur.execute(
+            """
+            SELECT page_number, ocr_engine, ocr_text FROM document_pages
+            WHERE document_id = %s AND ocr_text IS NOT NULL ORDER BY page_number
+            """,
+            (document_id,),
+        )
+        pages = [
+            OcrPageOut(page_number=number, ocr_engine=engine, text=plain_text(text))
+            for number, engine, text in cur.fetchall()
+        ]
+
+    return OcrTextOut(ocr_engine=document[0], pages=pages)
 
 
 def delete_document(conn: psycopg.Connection, document_id: int, user_id: int) -> bool:

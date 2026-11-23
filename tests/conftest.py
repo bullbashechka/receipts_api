@@ -13,6 +13,7 @@ import pytest
 import redis
 from alembic import command
 from alembic.config import Config
+from fakes import FakeLuna6
 from fastapi.testclient import TestClient
 
 from api import app
@@ -54,6 +55,17 @@ def clean_db() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def clean_cache() -> None:
     redis_client.flushdb()
+
+
+@pytest.fixture(autouse=True)
+def fake_luna6(monkeypatch) -> FakeLuna6:
+    """luna6 в тестах подменена: по умолчанию отвечает нейтральным текстом без признаков
+    документа, как и положено сервису, которого в тестах нет. Тест настраивает ответ сам."""
+    import worker
+
+    fake = FakeLuna6()
+    monkeypatch.setattr(worker, "luna6_client", fake)
+    return fake
 
 
 @pytest.fixture(autouse=True)

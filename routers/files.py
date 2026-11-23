@@ -8,11 +8,12 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
-from db import fetch_document_file, fetch_page_key
+from db import fetch_document_file, fetch_ocr_text, fetch_page_key
 from deps import get_current_user_id, pool, storage
 from excel import content_disposition
 from intake import CONTENT_TYPES
 from logging_setup import bind_log_context
+from models import OcrTextOut
 from storage import ObjectNotFoundError, StorageUnavailableError, original_key
 
 router = APIRouter()
@@ -106,3 +107,20 @@ def download_page_image(
         raise _unavailable() from None
 
     return Response(content=content, media_type="image/png", headers=SECURITY_HEADERS)
+
+
+@router.get(
+    "/documents/{document_id}/ocr-text",
+    responses={404: {"description": "документ не найден"}},
+)
+def get_ocr_text(
+    document_id: int, user_id: Annotated[int, Depends(get_current_user_id)]
+) -> OcrTextOut:
+    """Распознанный текст по страницам, без меток рукописных фрагментов (PRD §6.5)."""
+    with pool.connection() as conn:
+        found = fetch_ocr_text(conn=conn, document_id=document_id, user_id=user_id)
+
+    if found is None:
+        raise HTTPException(status_code=404, detail="документ не найден")
+
+    return found
