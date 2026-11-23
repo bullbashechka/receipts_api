@@ -14,6 +14,7 @@ from routers import (
     categories,
     documents,
     exports,
+    files,
     system,
     uploads,
     vat_rates,
@@ -53,4 +54,5 @@ app.include_router(categories.router)
 app.include_router(documents.router)
 app.include_router(uploads.router)
 app.include_router(exports.router)
+app.include_router(files.router)
 app.include_router(vat_rates.router)

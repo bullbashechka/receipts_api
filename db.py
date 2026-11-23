@@ -905,6 +905,56 @@ def save_derived(
         )
 
 
+@dataclass(frozen=True)
+class DocumentFile:
+    """Что известно об исходном файле документа. У документов ручного ввода file_format пуст."""
+
+    source: str
+    file_name: str | None
+    file_format: str | None
+
+
+def fetch_document_file(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> DocumentFile | None:
+    """Исходный файл документа. None, если документа нет или он чужой."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT source, file_name, file_format FROM documents "
+            "WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        )
+        row = cur.fetchone()
+
+    return None if row is None else DocumentFile(**row)
+
+
+def fetch_page_key(
+    conn: psycopg.Connection,
+    document_id: int,
+    user_id: int,
+    page_number: int,
+    variant: str,
+) -> str | None:
+    """Ключ изображения страницы в хранилище: original (как загружена) или processed (после
+    предобработки). None, если документа, страницы или такого варианта нет."""
+    column = {"original": "original_key", "processed": "processed_key"}[variant]
+
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT p.{column}
+            FROM document_pages p
+            JOIN documents d ON d.id = p.document_id
+            WHERE d.id = %s AND d.user_id = %s AND p.page_number = %s
+            """,
+            (document_id, user_id, page_number),
+        )
+        row = cur.fetchone()
+
+    return None if row is None else row[0]
+
+
 def delete_document(conn: psycopg.Connection, document_id: int, user_id: int) -> bool:
     """Удаляет документ вместе со строками, страницами и проверками (ON DELETE CASCADE).
     Журнал не удаляется: у него нет внешнего ключа на documents."""

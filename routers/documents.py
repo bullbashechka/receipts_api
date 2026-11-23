@@ -4,11 +4,13 @@
 иначе «stats» будет принят за номер документа.
 """
 
+import logging
 from dataclasses import replace
 from datetime import date
 from typing import Annotated, Any, Literal
 
 import psycopg
+from botocore.exceptions import ClientError
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime
@@ -27,7 +29,7 @@ from db import (
     save_document,
     transition_status,
 )
-from deps import get_current_user_id, pool
+from deps import get_current_user_id, pool, storage
 from documents import (
     HEADER_MODELS,
     STALE_VERSION_MESSAGE,
@@ -59,6 +61,9 @@ from review import (
     recheck_document,
     verify_document,
 )
+from storage import StorageUnavailableError, document_prefix
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -414,6 +419,15 @@ def remove_document(
         # Копии удалённого документа больше не на что ссылаться.
         recheck_dependents(
             conn=conn, document_id=document_id, user_id=user_id, deleted=True
+        )
+
+    # Объекты удаляются после коммита: откат не должен оставить документ без файла. Не вышло,
+    # объекты без документа уберёт ежедневная чистка (PRD §6.3).
+    try:
+        storage.delete_prefix(document_prefix(user_id, document_id))
+    except (StorageUnavailableError, ClientError):
+        logger.warning(
+            "объекты удалённого документа не удалены", extra={"stage": "delete"}
         )
 
 
