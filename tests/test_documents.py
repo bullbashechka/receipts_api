@@ -374,10 +374,8 @@ def test_foreign_documents_are_invisible(
         client.get(f"/documents/{mine['id']}/audit", headers=stranger).status_code
         == 404
     )
-    assert client.get("/documents", headers=stranger).json() == {
-        "items": [],
-        "total_count": 0,
-    }
+    stranger_list = client.get("/documents", headers=stranger).json()
+    assert (stranger_list["items"], stranger_list["total_count"]) == ([], 0)
     # У владельца всё на месте.
     assert client.get(f"/documents/{mine['id']}").status_code == 200
 

@@ -11,7 +11,8 @@ def test_delete_document(client: TestClient, make_document):
     assert response.status_code == 204
     assert response.content == b""
     assert client.get(f"/documents/{document['id']}").status_code == 404
-    assert client.get("/documents").json() == {"items": [], "total_count": 0}
+    remaining = client.get("/documents").json()
+    assert (remaining["items"], remaining["total_count"]) == ([], 0)
 
 
 def test_verified_document_can_be_deleted(client: TestClient, make_document, sql):
