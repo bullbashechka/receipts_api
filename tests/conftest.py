@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from api import app
 from config import DATABASE_URL, REDIS_URL
+from deps import storage
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 
@@ -25,6 +26,11 @@ redis_client = redis.Redis.from_url(REDIS_URL)
 @pytest.fixture(scope="session", autouse=True)
 def apply_migrations_head() -> None:
     command.upgrade(Config(str(ALEMBIC_INI)), "head")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def create_bucket() -> None:
+    storage.ensure_bucket()
 
 
 @pytest.fixture(scope="session")
@@ -46,6 +52,11 @@ def clean_db() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def clean_cache() -> None:
     redis_client.flushdb()
+
+
+@pytest.fixture(autouse=True)
+def clean_storage(create_bucket) -> None:
+    storage.delete_prefix("")
 
 
 @pytest.fixture

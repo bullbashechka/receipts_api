@@ -42,6 +42,37 @@ def test_start_with_bad_confidence_threshold_fails(value):
     assert "Traceback" not in result.stderr
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["S3_ENDPOINT_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_BUCKET"],
+)
+def test_start_without_object_storage_settings_fails(name):
+    result = import_config(**{name: ""})
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_start_with_bad_s3_endpoint_fails_and_does_not_print_the_secret():
+    result = import_config(
+        S3_ENDPOINT_URL="ftp://minio:9000", S3_SECRET_KEY="distinctive-s3-secret"
+    )
+
+    assert result.returncode != 0
+    assert "S3_ENDPOINT_URL" in result.stderr
+    assert "distinctive-s3-secret" not in result.stderr
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-1", "33", "1.5"])
+def test_start_with_bad_worker_concurrency_fails(value):
+    result = import_config(WORKER_CONCURRENCY=value)
+
+    assert result.returncode != 0
+    assert "WORKER_CONCURRENCY" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
 def parse_env_example() -> dict[str, str]:
     values = {}
     for line in (ROOT / ".env.example").read_text().splitlines():

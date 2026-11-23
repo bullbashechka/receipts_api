@@ -6,6 +6,7 @@
 """
 
 import os
+import re
 import sys
 from collections.abc import Mapping
 from urllib.parse import urlsplit
@@ -23,11 +24,21 @@ DEFAULT_TIMEZONE = "Asia/Almaty"
 
 DEFAULT_CONFIDENCE_THRESHOLD = "0.8"
 
+DEFAULT_WORKER_CONCURRENCY = "2"
+MAX_WORKER_CONCURRENCY = 32
+
+# Правила имён бакетов S3: 3-63 символа, строчные латинские буквы, цифры, дефис и точка.
+_BUCKET_NAME = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
+
 # Допустимые схемы адресов подключения.
 _URL_SCHEMES: dict[str, tuple[str, ...]] = {
     "DATABASE_URL": ("postgresql", "postgres"),
     "REDIS_URL": ("redis", "rediss", "unix"),
+    "S3_ENDPOINT_URL": ("http", "https"),
 }
+
+# Обязательные строки без своих правил разбора.
+_REQUIRED_TEXT = ("S3_ACCESS_KEY", "S3_SECRET_KEY")
 
 _PASSWORD_HINT = (
     "Если в пароле есть символы @ : / # ?, их нужно закодировать (например, @ → %40) "
@@ -72,6 +83,27 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
             errors.append(f"{name} не задана")
         elif (problem := _url_problem(value, schemes)) is not None:
             errors.append(f"{name}: {problem}")
+
+    for name in _REQUIRED_TEXT:
+        if not env.get(name, "").strip():
+            errors.append(f"{name} не задан")
+
+    bucket = env.get("S3_BUCKET", "").strip()
+    if not bucket:
+        errors.append("S3_BUCKET не задан")
+    elif not _BUCKET_NAME.fullmatch(bucket):
+        errors.append(
+            "S3_BUCKET: имя бакета из 3-63 символов, строчные латинские буквы, цифры, "
+            "дефис и точка"
+        )
+
+    concurrency = env.get("WORKER_CONCURRENCY", DEFAULT_WORKER_CONCURRENCY).strip()
+    if not (
+        concurrency.isdecimal() and 1 <= int(concurrency) <= MAX_WORKER_CONCURRENCY
+    ):
+        errors.append(
+            f"WORKER_CONCURRENCY должен быть целым числом от 1 до {MAX_WORKER_CONCURRENCY}"
+        )
 
     secret = env.get("JWT_SECRET", "")
     if not secret.strip():
@@ -131,6 +163,17 @@ SECRET_KEY = os.environ["JWT_SECRET"]
 REDIS_URL = os.environ["REDIS_URL"].strip()
 
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+
+# Хранилище исходных файлов и страниц (MinIO или другой S3-совместимый сервис).
+S3_ENDPOINT_URL = os.environ["S3_ENDPOINT_URL"].strip()
+S3_ACCESS_KEY = os.environ["S3_ACCESS_KEY"].strip()
+S3_SECRET_KEY = os.environ["S3_SECRET_KEY"].strip()
+S3_BUCKET = os.environ["S3_BUCKET"].strip()
+
+# Сколько документов один экземпляр worker обрабатывает одновременно.
+WORKER_CONCURRENCY = int(
+    os.environ.get("WORKER_CONCURRENCY", DEFAULT_WORKER_CONCURRENCY)
+)
 
 # Часовой пояс дат документов: дата и время без пояса понимаются в нём.
 APP_TIMEZONE = os.environ.get("APP_TIMEZONE", DEFAULT_TIMEZONE).strip()

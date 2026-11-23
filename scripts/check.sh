@@ -41,8 +41,8 @@ step "mypy"
 mypy .
 
 step "pytest"
-if ! docker compose up -d --wait test_db test_redis > /dev/null 2>&1; then
-  echo "Не запустились test_db и test_redis: docker compose up -d test_db test_redis" >&2
+if ! docker compose up -d --wait test_db test_redis test_minio > /dev/null 2>&1; then
+  echo "Не запустились test_db, test_redis и test_minio: docker compose up -d test_db test_redis test_minio" >&2
   exit 1
 fi
 pytest -q

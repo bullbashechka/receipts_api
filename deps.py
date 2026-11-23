@@ -1,5 +1,5 @@
-"""Общие объекты приложения: пул соединений с БД, хэшер паролей, клиент LLM и
-зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
+"""Общие объекты приложения: пул соединений с БД, хранилище файлов, хэшер паролей, клиент
+LLM и зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
 
 import secrets
 from typing import Annotated
@@ -10,10 +10,19 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import ExpiredSignatureError, InvalidTokenError
 from psycopg_pool import ConnectionPool
 
-from config import API_KEY, DATABASE_URL, OPENAI_SERVICE_TIMEOUT
+from config import (
+    API_KEY,
+    DATABASE_URL,
+    OPENAI_SERVICE_TIMEOUT,
+    S3_ACCESS_KEY,
+    S3_BUCKET,
+    S3_ENDPOINT_URL,
+    S3_SECRET_KEY,
+)
 from llm import LLMClient
 from logging_setup import bind_log_context
 from security import TokenInfoError, decode_token
+from storage import Storage
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -28,6 +37,13 @@ DUMMY_PASSWORD_HASH = hasher.hash(secrets.token_urlsafe(32))
 pool = ConnectionPool(DATABASE_URL, open=False)
 
 llm_client = LLMClient(API_KEY, OPENAI_SERVICE_TIMEOUT)
+
+storage = Storage(
+    endpoint_url=S3_ENDPOINT_URL,
+    access_key=S3_ACCESS_KEY,
+    secret_key=S3_SECRET_KEY,
+    bucket=S3_BUCKET,
+)
 
 
 def get_current_user_id(
