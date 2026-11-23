@@ -36,6 +36,7 @@ from models import (
     UserOut,
     VatRateOut,
 )
+from stats import aggregate_expenses
 
 
 def save_category(conn: psycopg.Connection, name: str) -> CategoryOut:
@@ -848,7 +849,8 @@ def fetch_document_stats(
 
     Начало периода входит, конец нет. Считаются подтверждённые чеки, а с include_unverified
     ещё и те, что ждут проверки. Строки без суммы не считаются. Скидка на позицию уже учтена
-    в сумме строки, скидка на весь чек по категориям не раскладывается."""
+    в сумме строки, скидка на весь чек раскладывается по позициям, а чек без позиций идёт
+    в «Без категории» итогом (см. stats.py)."""
     statuses = [Status.VERIFIED.value]
     if include_unverified:
         statuses.append(Status.NEEDS_REVIEW.value)
@@ -856,24 +858,23 @@ def fetch_document_stats(
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
-            SELECT c.name AS category_name,
-                   sum(l.amount) AS total_expenses,
-                   count(l.id) AS items_count
-            FROM document_lines l
-            JOIN documents d ON l.document_id = d.id
+            SELECT d.id AS document_id, d.total,
+                   (d.fields #>> '{discount,value}')::numeric AS discount,
+                   l.amount, c.name AS category_name
+            FROM documents d
+            LEFT JOIN document_lines l
+                ON l.document_id = d.id AND l.amount IS NOT NULL
             LEFT JOIN categories c ON l.category_id = c.id
             WHERE d.user_id = %s
             AND d.type = 'receipt'
             AND d.status = ANY(%s)
-            AND l.amount IS NOT NULL
             AND (%s::timestamptz IS NULL OR d.issued_at >= %s)
             AND (%s::timestamptz IS NULL OR d.issued_at < %s)
-            GROUP BY c.name
-            ORDER BY sum(l.amount) DESC, c.name
+            ORDER BY d.id, l.position
             """,
             (user_id, statuses, period_start, period_start, period_end, period_end),
         )
 
         rows = cur.fetchall()
 
-    return [Stat(**row) for row in rows]
+    return aggregate_expenses(rows)

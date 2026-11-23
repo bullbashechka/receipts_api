@@ -16,8 +16,10 @@ def make_receipt_document(make_document, sql) -> Callable[..., dict]:
         issued_at: str = "2026-03-10T12:00:00+00:00",
         lines: list[dict] | None = None,
         doc_type: str = "receipt",
+        extra_fields: dict | None = None,
     ) -> dict:
         fields = {"issued_at": issued_at} if doc_type == "receipt" else {}
+        fields.update(extra_fields or {})
         document = make_document(
             type=doc_type,
             fields=fields,
@@ -205,3 +207,70 @@ def test_stats_do_not_include_foreign_receipts(
 
     assert response.status_code == 200
     assert response.json() == []
+
+
+def test_stats_spread_the_receipt_discount_over_the_lines(
+    client: TestClient, make_category, make_receipt_document
+):
+    food = make_category(name="продукты")["id"]
+    household = make_category(name="быт")["id"]
+    make_receipt_document(
+        lines=[
+            {"name": "т", "amount": 3000, "category_id": food},
+            {"name": "т", "amount": 1000, "category_id": household},
+        ],
+        extra_fields={"discount": 400, "total": 3600},
+    )
+
+    data = get_stats(client)
+
+    # Реально потрачено 3 600: скидка легла на категории пропорционально суммам.
+    assert data == [
+        {"category_name": "продукты", "total_expenses": "2700.00", "items_count": 1},
+        {"category_name": "быт", "total_expenses": "900.00", "items_count": 1},
+    ]
+
+
+def test_stats_discount_cents_are_spread_without_losing_a_tiyn(
+    client: TestClient, make_category, make_receipt_document
+):
+    categories = [make_category(name=f"к{i}")["id"] for i in range(3)]
+    make_receipt_document(
+        lines=[{"name": "т", "amount": 100, "category_id": c} for c in categories],
+        extra_fields={"discount": 100, "total": 200},
+    )
+
+    data = get_stats(client)
+
+    amounts = sorted(item["total_expenses"] for item in data)
+    assert amounts == ["66.66", "66.67", "66.67"]
+    assert sum(float(a) for a in amounts) == pytest.approx(200)
+
+
+def test_stats_count_the_total_of_a_receipt_without_lines(
+    client: TestClient, make_receipt_document
+):
+    make_receipt_document(lines=[], extra_fields={"total": 500})
+    make_receipt_document(lines=[{"name": "т", "amount": 100}])
+
+    data = get_stats(client)
+
+    # Деньги потрачены, хотя позиции не введены: они в группе без категории.
+    assert data == [
+        {"category_name": None, "total_expenses": "600.00", "items_count": 1}
+    ]
+
+
+def test_stats_without_lines_follow_status_and_period(
+    client: TestClient, make_receipt_document
+):
+    make_receipt_document(lines=[], extra_fields={"total": 500}, status="needs_review")
+    make_receipt_document(
+        lines=[],
+        extra_fields={"total": 700},
+        issued_at="2026-04-10T12:00:00+00:00",
+    )
+
+    assert get_stats(client) != []
+    assert get_stats(client, include_unverified=True)[0]["total_expenses"] == "1200.00"
+    assert get_stats(client, period_end="2026-04-01T00:00:00+00:00") == []
