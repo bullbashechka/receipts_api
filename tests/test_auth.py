@@ -254,6 +254,7 @@ def test_register_same_mail(client: TestClient, payload):
         pytest.param(
             "POST", "/documents/1/confirm", {"version": 1}, id="confirm_document"
         ),
+        pytest.param("POST", "/documents/upload", None, id="upload_documents"),
         pytest.param("GET", "/documents/1/export.xlsx", None, id="export_document"),
         pytest.param("GET", "/exports/registry.xlsx", None, id="export_registry"),
     ],

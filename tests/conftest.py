@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 
 from api import app
 from config import DATABASE_URL, REDIS_URL
-from deps import storage
+from deps import job_queue, storage
+from storage import StorageUnavailableError
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 
@@ -180,6 +181,36 @@ def insert_document(client: TestClient, sql) -> Callable[..., int]:
         return document_id
 
     return _insert
+
+
+class BrokenRedis:
+    """Redis, который не отвечает на любые команды."""
+
+    def __getattr__(self, name):
+        def fail(*args, **kwargs):
+            raise redis.ConnectionError("down")
+
+        return fail
+
+
+@pytest.fixture
+def redis_down(monkeypatch) -> None:
+    """Очередь заданий не достаёт Redis; остальное работает."""
+    monkeypatch.setattr(job_queue, "client", BrokenRedis())
+
+
+@pytest.fixture
+def storage_down(monkeypatch) -> list[str]:
+    """Хранилище файлов не отвечает. Возвращает ключи, которые пытались записать."""
+    attempts: list[str] = []
+
+    def fail(key, *args, **kwargs):
+        attempts.append(key)
+        raise StorageUnavailableError("down")
+
+    monkeypatch.setattr(storage, "put", fail)
+    monkeypatch.setattr(storage, "get", fail)
+    return attempts
 
 
 @pytest.fixture

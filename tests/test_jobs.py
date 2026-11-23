@@ -2,7 +2,7 @@
 
 import pytest
 import redis
-from conftest import redis_client
+from conftest import BrokenRedis, redis_client
 
 import jobs
 from deps import job_queue
@@ -102,16 +102,6 @@ def test_job_queued_before_the_group_exists_is_not_lost():
     (job,) = job_queue.read("worker-1", count=10)
 
     assert job.document_id == 3
-
-
-class BrokenRedis:
-    """Redis, который не отвечает на любые команды."""
-
-    def __getattr__(self, name):
-        def fail(*args, **kwargs):
-            raise redis.ConnectionError("down")
-
-        return fail
 
 
 def test_enqueue_and_schedule_do_not_raise_when_redis_is_down():

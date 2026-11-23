@@ -235,6 +235,18 @@ class DocumentListOut(BaseModel):
     verified_count: int
 
 
+class UploadResultOut(BaseModel):
+    """Итог по одному файлу веб-загрузки (PRD §6.1)."""
+
+    filename: str
+    result: Literal["created", "duplicate", "rejected"]
+    document_id: int | None
+    # Статус существующего документа у дубликата: у документа в «ошибке обработки» интерфейс
+    # подсказывает «Распознать заново».
+    document_status: str | None
+    error: str | None
+
+
 class AuditEntryOut(BaseModel):
     id: int
     created_at: datetime
