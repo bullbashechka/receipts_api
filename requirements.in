@@ -8,6 +8,7 @@ python-dotenv==1.2.3
 redis==8.1.0
 argon2-cffi==25.1.0
 pyjwt==2.15.1
+openpyxl==3.1.5
 
 # Импортируются в коде напрямую, раньше попадали в окружение только транзитивно:
 # httpx (llm.py), sqlalchemy (migrations/env.py), uvicorn (запуск в Docker).

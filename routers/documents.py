@@ -4,6 +4,7 @@
 иначе «stats» будет принят за номер документа.
 """
 
+from dataclasses import replace
 from datetime import date
 from typing import Annotated, Any, Literal
 
@@ -171,13 +172,10 @@ def create_document(
     return created
 
 
-@router.get("/documents")
-def list_documents(
-    user_id: Annotated[int, Depends(get_current_user_id)],
+def registry_filters(
     doc_type: Annotated[
         Literal["receipt", "z2", "unknown"] | None, Query(alias="type")
     ] = None,
-    statuses: Annotated[list[Status] | None, Query(alias="status")] = None,
     source: Literal["web", "telegram", "manual"] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
@@ -185,17 +183,10 @@ def list_documents(
     q: Annotated[str | None, Query(max_length=100)] = None,
     has_warnings: bool | None = None,
     ids: Annotated[str | None, Query(pattern=r"^\d{1,18}(,\d{1,18}){0,99}$")] = None,
-    sort: Literal[
-        "date", "-date", "uploaded_at", "-uploaded_at", "total", "-total"
-    ] = "-uploaded_at",
-    limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
-) -> DocumentListOut:
-    """Реестр документов (PRD §6.15). Параметры status и ids принимают несколько значений:
-    ?status=needs_review&status=verified, ?ids=3,5,8."""
-    filters = RegistryFilter(
+) -> RegistryFilter:
+    """Фильтры реестра без статуса. Общие для списка документов и выгрузки в Excel."""
+    return RegistryFilter(
         doc_type=doc_type,
-        statuses=[status.value for status in statuses] if statuses else None,
         source=source,
         date_from=date_from,
         date_to=date_to,
@@ -204,6 +195,23 @@ def list_documents(
         has_warnings=has_warnings,
         ids=[int(item) for item in ids.split(",")] if ids else None,
     )
+
+
+@router.get("/documents")
+def list_documents(
+    user_id: Annotated[int, Depends(get_current_user_id)],
+    filters: Annotated[RegistryFilter, Depends(registry_filters)],
+    statuses: Annotated[list[Status] | None, Query(alias="status")] = None,
+    sort: Literal[
+        "date", "-date", "uploaded_at", "-uploaded_at", "total", "-total"
+    ] = "-uploaded_at",
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> DocumentListOut:
+    """Реестр документов (PRD §6.15). Параметры status и ids принимают несколько значений:
+    ?status=needs_review&status=verified, ?ids=3,5,8."""
+    if statuses:
+        filters = replace(filters, statuses=[status.value for status in statuses])
 
     with pool.connection() as conn:
         return fetch_documents(
