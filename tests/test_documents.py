@@ -147,7 +147,9 @@ def test_create_receipt(client: TestClient, make_category):
     assert document["version"] == 1
     assert document["confirmed_at"] is None
     assert document["warnings_count"] == 0
-    assert document["checks"] == []
+    # С этапа 2 проверки запускаются при создании (tests/test_document_checks.py); у
+    # согласованного чека ни одна не провалена.
+    assert all(check["result"] != "failed" for check in document["checks"])
     assert document["pages"] == []
 
     fields = document["fields"]
