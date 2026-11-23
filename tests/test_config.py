@@ -73,6 +73,36 @@ def test_start_with_bad_worker_concurrency_fails(value):
     assert "Traceback" not in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LUNA6_TIMEOUT_SECONDS", "abc"),
+        ("LUNA6_TIMEOUT_SECONDS", "0"),
+        ("LLM_TIMEOUT_SECONDS", "-5"),
+        ("OCR_BUDGET_SECONDS", "nan"),
+        ("PARSE_BUDGET_SECONDS", "0"),
+        ("LUNA6_API_URL", "ftp://luna6.example"),
+        ("OPENAI_BASE_URL", "not a url"),
+        ("TESSERACT_LANGS", "rus kaz"),
+    ],
+    ids=lambda value: value,
+)
+def test_start_with_bad_recognition_settings_fails(name, value):
+    result = import_config(**{name: value})
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_recognition_settings_have_defaults_and_luna6_may_be_unset():
+    result = import_config(
+        LUNA6_API_URL="", LUNA6_API_KEY="", LUNA6_MODEL="", OPENAI_BASE_URL=""
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 def parse_env_example() -> dict[str, str]:
     values = {}
     for line in (ROOT / ".env.example").read_text().splitlines():

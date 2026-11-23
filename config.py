@@ -37,6 +37,19 @@ _URL_SCHEMES: dict[str, tuple[str, ...]] = {
     "S3_ENDPOINT_URL": ("http", "https"),
 }
 
+DEFAULT_TESSERACT_LANGS = "rus+kaz+eng"
+_TESSERACT_LANGS = re.compile(r"[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*")
+
+# Числа секунд этапа 4 и их значения по умолчанию (PRD §6.5, §6.7, решение о бюджете времени:
+# распознавание и разбор получают по 45 секунд на документ, потом включается резервный
+# компонент).
+_POSITIVE_NUMBERS = {
+    "LUNA6_TIMEOUT_SECONDS": "20",
+    "LLM_TIMEOUT_SECONDS": "30",
+    "OCR_BUDGET_SECONDS": "45",
+    "PARSE_BUDGET_SECONDS": "45",
+}
+
 # Обязательные строки без своих правил разбора.
 _REQUIRED_TEXT = ("S3_ACCESS_KEY", "S3_SECRET_KEY")
 
@@ -137,6 +150,26 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
             "ожидается название из базы IANA, например Asia/Almaty"
         )
 
+    # Распознавание (этап 4). Пустое значение означает «по умолчанию»; luna6 без адреса,
+    # ключа или модели не используется, и OCR сразу идёт через Tesseract.
+    for name, default in _POSITIVE_NUMBERS.items():
+        value = env.get(name, "").strip() or default
+        try:
+            number_ok = 0 < float(value) < float("inf")
+        except ValueError:
+            number_ok = False
+        if not number_ok:
+            errors.append(f"{name} должен быть положительным числом секунд")
+
+    for name in ("LUNA6_API_URL", "OPENAI_BASE_URL"):
+        value = env.get(name, "").strip()
+        if value and (problem := _url_problem(value, ("http", "https"))) is not None:
+            errors.append(f"{name}: {problem}")
+
+    langs = env.get("TESSERACT_LANGS", "").strip() or DEFAULT_TESSERACT_LANGS
+    if not _TESSERACT_LANGS.fullmatch(langs):
+        errors.append("TESSERACT_LANGS: коды языков через плюс, например rus+kaz+eng")
+
     return errors
 
 
@@ -192,3 +225,28 @@ REFRESH_TOKEN_LIFETIME = 30  # in days
 OPENAI_SERVICE_TIMEOUT = 30  # in seconds
 
 OPENAI_MODEL_NAME = "gpt-4o-mini"
+
+
+def _text(name: str, default: str = "") -> str:
+    return os.environ.get(name, "").strip() or default
+
+
+# Основной OCR: модель luna6 по OpenAI-совместимому API (PRD §6.5). Без адреса, ключа и
+# имени модели она не используется.
+LUNA6_API_URL = _text("LUNA6_API_URL")
+LUNA6_API_KEY = _text("LUNA6_API_KEY")
+LUNA6_MODEL = _text("LUNA6_MODEL")
+LUNA6_TIMEOUT_SECONDS = float(_text("LUNA6_TIMEOUT_SECONDS", "20"))
+
+# Резервный OCR: Tesseract. TESSERACT_CMD нужен, если исполняемого файла нет в PATH.
+TESSERACT_LANGS = _text("TESSERACT_LANGS", DEFAULT_TESSERACT_LANGS)
+TESSERACT_CMD = _text("TESSERACT_CMD")
+
+# Разбор полей: OpenAI Chat Completions (PRD §6.7).
+OPENAI_BASE_URL = _text("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+LLM_MODEL = _text("LLM_MODEL", "gpt-4o-mini")
+LLM_TIMEOUT_SECONDS = float(_text("LLM_TIMEOUT_SECONDS", "30"))
+
+# Бюджет времени на документ: когда он исчерпан, сразу включается резервный компонент.
+OCR_BUDGET_SECONDS = float(_text("OCR_BUDGET_SECONDS", "45"))
+PARSE_BUDGET_SECONDS = float(_text("PARSE_BUDGET_SECONDS", "45"))
