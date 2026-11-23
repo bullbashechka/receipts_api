@@ -1,5 +1,5 @@
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -8,6 +8,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from checks import CheckResult
 from documents import (
     LINE_COLUMNS,
     TRANSITIONS,
@@ -24,6 +25,7 @@ from logging_setup import get_request_id
 from models import (
     AuditEntryOut,
     CategoryOut,
+    CheckOut,
     DocumentListOut,
     DocumentOut,
     DocumentState,
@@ -313,6 +315,25 @@ def _documents_out(
             )
         )
 
+    cur.execute(
+        """
+        SELECT document_id, code, result, message, fields, details
+        FROM document_checks
+        WHERE document_id = ANY(%s)
+        ORDER BY id
+        """,
+        (list(types),),
+    )
+
+    checks_by_document: dict[int, list[CheckOut]] = defaultdict(list)
+
+    for check in cur.fetchall():
+        checks_by_document[check["document_id"]].append(
+            CheckOut(
+                **{key: value for key, value in check.items() if key != "document_id"}
+            )
+        )
+
     documents = []
 
     for row in rows:
@@ -322,10 +343,122 @@ def _documents_out(
                 **{key: value for key, value in row.items() if key != "fields"},
                 fields={code: FieldValueOut(**item) for code, item in header.items()},
                 lines=lines_by_document.get(row["id"], []),
+                checks=checks_by_document.get(row["id"], []),
             )
         )
 
     return documents
+
+
+# Документ a это копия документа b (PRD §6.9, DUPLICATE, с отклонением из TASKS.md 2.3):
+# у чека совпадает фискальный признак либо БИН продавца, номер, дата и итог; у З-2 совпадают
+# БИН организации (а без БИНа её наименование без учёта регистра), номер и дата.
+_DUPLICATE_MATCH = """(
+    (a.type = 'receipt' AND (
+        (a.fiscal_sign IS NOT NULL AND b.fiscal_sign = a.fiscal_sign)
+        OR (a.counterparty_bin IS NOT NULL AND a.doc_number IS NOT NULL
+            AND a.doc_date IS NOT NULL AND a.total IS NOT NULL
+            AND b.counterparty_bin = a.counterparty_bin AND b.doc_number = a.doc_number
+            AND b.doc_date = a.doc_date AND b.total = a.total)))
+    OR (a.type = 'z2' AND a.doc_number IS NOT NULL AND a.doc_date IS NOT NULL
+        AND b.doc_number = a.doc_number AND b.doc_date = a.doc_date
+        AND CASE WHEN a.counterparty_bin IS NOT NULL
+                 THEN b.counterparty_bin = a.counterparty_bin
+                 ELSE a.counterparty_name IS NOT NULL
+                      AND lower(b.counterparty_name) = lower(a.counterparty_name)
+            END)
+)"""
+
+
+def fetch_duplicate_ids(conn: psycopg.Connection, document_id: int) -> list[int]:
+    """Более ранние документы того же пользователя и типа, на которые документ похож.
+    Сравниваются документы «на проверке» и «проверен»: у загруженных и упавших нет полей.
+    Замечание получает только более поздний документ, поэтому смотрим только назад."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT b.id
+            FROM documents a
+            JOIN documents b ON b.user_id = a.user_id AND b.type = a.type
+                AND b.id < a.id AND b.status IN ('needs_review', 'verified')
+            WHERE a.id = %s AND {_DUPLICATE_MATCH}
+            ORDER BY b.id
+            """,
+            (document_id,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def fetch_dependent_ids(
+    conn: psycopg.Connection, document_id: int, user_id: int, deleted: bool
+) -> list[int]:
+    """Документы «на проверке», у которых результат DUPLICATE мог измениться из-за
+    документа document_id: те, у кого замечание на него ссылается, и (если документ не
+    удалён) более поздние, которые на него теперь похожи."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT d.id
+            FROM document_checks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.code = 'DUPLICATE' AND c.details @> %s
+            AND d.user_id = %s AND d.status = 'needs_review'
+            """,
+            (Jsonb({"document_ids": [document_id]}), user_id),
+        )
+        ids = {row[0] for row in cur.fetchall()}
+
+        if not deleted:
+            cur.execute(
+                f"""
+                SELECT a.id
+                FROM documents a
+                JOIN documents b ON b.user_id = a.user_id AND b.type = a.type
+                    AND b.id < a.id
+                WHERE b.id = %s AND a.status = 'needs_review' AND {_DUPLICATE_MATCH}
+                """,
+                (document_id,),
+            )
+            ids |= {row[0] for row in cur.fetchall()}
+
+    return sorted(ids)
+
+
+def replace_checks(
+    conn: psycopg.Connection,
+    document_id: int,
+    results: Sequence[CheckResult],
+    warnings_count: int,
+) -> None:
+    """Записывает результаты проверок вместо прежних и число замечаний документа. Версию
+    документа не меняет: проверки это производная от данных, а не правка."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM document_checks WHERE document_id = %s", (document_id,)
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO document_checks (document_id, code, result, message, fields, details)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    document_id,
+                    result.code,
+                    result.result,
+                    result.message,
+                    Jsonb(result.fields),
+                    _jsonb(result.details),
+                )
+                for result in results
+            ],
+        )
+
+        cur.execute(
+            "UPDATE documents SET warnings_count = %s WHERE id = %s",
+            (warnings_count, document_id),
+        )
 
 
 def fetch_document(
@@ -576,6 +709,55 @@ def apply_patch(
                     Jsonb(record.sources),
                 )
                 for position, record in plan.insert_lines
+            ],
+        )
+
+
+def save_derived(
+    conn: psycopg.Connection,
+    document_id: int,
+    fields: dict[str, Any],
+    registry: dict[str, Any],
+    line_updates: Sequence[tuple[int, int, LineRecord]],
+) -> None:
+    """Записывает вычисленные системой значения (итоги, ставки НДС). В отличие от
+    apply_patch не поднимает версию и не пишет в журнал: это не правка пользователя.
+    Вызывается под блокировкой lock_document."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET fields = %s, doc_number = %s, doc_date = %s, issued_at = %s,
+                counterparty_name = %s, counterparty_bin = %s, fiscal_sign = %s,
+                total = %s, vat_total = %s
+            WHERE id = %s
+            """,
+            (
+                Jsonb(fields),
+                registry["doc_number"],
+                registry["doc_date"],
+                registry["issued_at"],
+                registry["counterparty_name"],
+                registry["counterparty_bin"],
+                registry["fiscal_sign"],
+                registry["total"],
+                registry["vat_total"],
+                document_id,
+            ),
+        )
+
+        cur.executemany(
+            _UPDATE_LINE,
+            [
+                (
+                    position,
+                    *(record.columns[column] for column in LINE_COLUMNS),
+                    Jsonb(record.confidence),
+                    Jsonb(record.sources),
+                    line_id,
+                    document_id,
+                )
+                for line_id, position, record in line_updates
             ],
         )
 

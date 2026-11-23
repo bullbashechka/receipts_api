@@ -137,6 +137,7 @@ class CheckOut(BaseModel):
     result: str
     message: str | None
     fields: list[str]
+    details: Any = None
 
 
 class PageOut(BaseModel):

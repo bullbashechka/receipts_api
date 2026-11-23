@@ -47,6 +47,7 @@ from models import (
     DocumentPatch,
     Stat,
 )
+from review import recheck_dependents, recheck_document
 
 router = APIRouter()
 
@@ -109,6 +110,9 @@ def create_document(
             document_id=document_id,
             details={"source": "manual"},
         )
+
+        recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+        recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
 
         created = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
 
@@ -268,6 +272,9 @@ def edit_document(
                     details=entry.details,
                 )
 
+            recheck_document(conn=conn, document_id=document_id, user_id=user_id)
+            recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
+
         updated = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
 
     if updated is None:
@@ -305,6 +312,11 @@ def remove_document(
             action="deleted",
             document_id=document_id,
             details=document.snapshot(),
+        )
+
+        # Копии удалённого документа больше не на что ссылаться.
+        recheck_dependents(
+            conn=conn, document_id=document_id, user_id=user_id, deleted=True
         )
 
 

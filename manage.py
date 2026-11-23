@@ -20,6 +20,7 @@ import psycopg
 
 from config import DATABASE_URL
 from db import close_vat_rate, fetch_vat_rates, save_vat_rate
+from review import recheck_waiting_documents
 
 CODE_PATTERN = re.compile(r"[a-z0-9_]{1,20}")
 CENTS = Decimal("0.01")
@@ -129,10 +130,11 @@ def _add_rate(args: argparse.Namespace) -> int:
                 valid_from=args.valid_from,
                 valid_to=args.valid_to,
             )
+            rechecked = recheck_waiting_documents(conn=conn)
     except psycopg.errors.UniqueViolation:
         return _fail(f"Ставка с кодом {code} уже существует")
 
-    print(f"Добавлена ставка {code}")
+    print(f"Добавлена ставка {code}. Пересчитано документов на проверке: {rechecked}")
     return 0
 
 
@@ -140,13 +142,17 @@ def _close_rate(args: argparse.Namespace) -> int:
     try:
         with psycopg.connect(DATABASE_URL) as conn:
             closed = close_vat_rate(conn=conn, code=args.code, valid_to=args.valid_to)
+            rechecked = recheck_waiting_documents(conn=conn) if closed else 0
     except psycopg.errors.CheckViolation:
         return _fail("Дата окончания раньше даты начала")
 
     if not closed:
         return _fail(f"Ставка с кодом {args.code} не найдена")
 
-    print(f"Ставка {args.code} закрыта датой {args.valid_to.isoformat()}")
+    print(
+        f"Ставка {args.code} закрыта датой {args.valid_to.isoformat()}. "
+        f"Пересчитано документов на проверке: {rechecked}"
+    )
     return 0
 
 
