@@ -1,6 +1,6 @@
 # Пароли берутся из .env (образец: .env.example). Compose читает файл целиком,
 # поэтому POSTGRES_PASSWORD и REDIS_PASSWORD нужны при любой команде, в том числе для тестов.
-# Базы и Redis слушают только 127.0.0.1: из локальной сети до них не достучаться.
+# Базы, Redis и MinIO слушают только 127.0.0.1: из локальной сети до них не достучаться.
 # Готовность Postgres проверяется по TCP (-h 127.0.0.1): при первом запуске образ сначала поднимает
 # временный сервер только на unix-сокете, и проверка по сокету сообщила бы «готов» слишком рано.
 services:
@@ -13,10 +13,38 @@ services:
         condition: service_healthy
       cache_redis:
         condition: service_healthy
+      minio:
+        condition: service_healthy
     env_file: .env
     environment:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}@db:5432/receipts
       REDIS_URL: redis://:${REDIS_PASSWORD:?Задайте REDIS_PASSWORD в .env}@cache_redis:6379/0
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:?Задайте MINIO_ROOT_USER в .env}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Задайте MINIO_ROOT_PASSWORD в .env}
+
+  # Фоновый обработчик очереди распознавания (этап 3). Два экземпляра: один может упасть или
+  # перезапускаться, второй продолжит. Миграции выполняет api, поэтому worker сам ждёт схему.
+  worker:
+    build: .
+    command: ["python", "worker.py"]
+    deploy:
+      replicas: 2
+    stop_grace_period: 70s
+    depends_on:
+      db:
+        condition: service_healthy
+      cache_redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}@db:5432/receipts
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Задайте REDIS_PASSWORD в .env}@cache_redis:6379/0
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:?Задайте MINIO_ROOT_USER в .env}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Задайте MINIO_ROOT_PASSWORD в .env}
 
   db:
     image: postgres:16
@@ -71,6 +99,43 @@ services:
     ports:
       - "127.0.0.1:6380:6379"
 
+  # Хранилище исходных файлов и страниц. Публичного доступа и подписанных ссылок нет: браузер
+  # получает файлы только через API (PRD §6.3). Порт 9001 это веб-консоль администратора.
+  # Версия закреплена: образ MinIO без тега меняется без предупреждения.
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Задайте MINIO_ROOT_USER в .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Задайте MINIO_ROOT_PASSWORD в .env}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      retries: 10
+
+  # MinIO для тестов: одноразовый, в памяти, на порту 9002. Ключи фиксированные (порт
+  # открыт только локально) и совпадают с pytest.ini.
+  test_minio:
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: test-access
+      MINIO_ROOT_PASSWORD: test-secret
+    ports:
+      - "127.0.0.1:9002:9000"
+    tmpfs:
+      - /data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 2s
+      retries: 10
+
 volumes:
   db_data:
   redis_data:
+  minio_data:

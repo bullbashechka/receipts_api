@@ -8,6 +8,7 @@ python-dotenv==1.2.3
 redis==8.1.0
 argon2-cffi==25.1.0
 pyjwt==2.15.1
+openpyxl==3.1.5
 
 # Импортируются в коде напрямую, раньше попадали в окружение только транзитивно:
 # httpx (llm.py), sqlalchemy (migrations/env.py), uvicorn (запуск в Docker).
@@ -18,3 +19,17 @@ uvicorn[standard]>=0.54,<1
 # Часовые пояса для APP_TIMEZONE: в python:3.12-slim системной базы нет, zoneinfo без неё
 # не находит ни одного пояса. Версия закреплена lock-файлом: в старых базах Алматы это UTC+6.
 tzdata
+
+# Этап 3: хранилище файлов (MinIO по протоколу S3) и проверка и чтение загруженных файлов.
+# pillow-heif читает HEIC, pypdf смотрит число страниц и шифрование PDF при приёме,
+# pypdfium2 рисует страницы PDF в worker.
+boto3==1.44.9
+pillow==13.0.0
+pillow-heif==1.8.1
+pypdf==7.1.1
+pypdfium2==5.15.2
+
+# Этап 4: предобработка страниц (поворот, обрезка, выравнивание, CLAHE) и поиск QR-кода.
+# Headless-сборка без графических библиотек, поэтому ставится в python:3.12-slim без apt.
+numpy==2.5.5
+opencv-python-headless==5.1.0.95

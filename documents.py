@@ -231,6 +231,76 @@ REQUIRED_LINE: dict[str, set[str]] = {
 }
 
 
+# Названия полей для сообщений проверок и для Excel (PRD §5, §6.16). Код поля в API один
+# для типа документа, название то, что видит человек.
+HEADER_LABELS: dict[str, dict[str, str]] = {
+    "receipt": {
+        "seller_name": "Продавец",
+        "seller_bin": "БИН/ИИН продавца",
+        "rnm": "РНМ",
+        "znm": "ЗНМ",
+        "fiscal_sign": "Фискальный признак",
+        "receipt_number": "Номер чека",
+        "issued_at": "Дата и время",
+        "total": "Итог",
+        "vat_total": "В том числе НДС",
+        "payment_method": "Способ оплаты",
+        "discount": "Скидка на чек",
+    },
+    "z2": {
+        "org_name": "Организация",
+        "org_bin": "ИИН/БИН",
+        "doc_number": "Номер документа",
+        "doc_date": "Дата составления",
+        "sender_name": "Организация-отправитель",
+        "recipient_name": "Организация-получатель",
+        "responsible_person": "Ответственный за поставку",
+        "transport_org": "Транспортная организация",
+        "ttn_number": "Номер товарно-транспортной накладной",
+        "ttn_date": "Дата товарно-транспортной накладной",
+        "total_qty_to_release": "Итого: подлежит отпуску",
+        "total_qty_released": "Итого: отпущено",
+        "total_amount_with_vat": "Итого: сумма с НДС",
+        "total_vat": "Итого: сумма НДС",
+        "qty_in_words": "Количество прописью",
+        "amount_in_words": "Сумма прописью",
+        "release_permitted_position": "Отпуск разрешил: должность",
+        "release_permitted_name": "Отпуск разрешил: расшифровка подписи",
+        "chief_accountant_name": "Главный бухгалтер: расшифровка подписи",
+        "released_by_name": "Отпустил: расшифровка подписи",
+        "received_by_name": "Запасы получил: расшифровка подписи",
+        "poa_number": "По доверенности №",
+        "poa_date": "Доверенность от",
+        "poa_issued_to": "Доверенность выдана",
+        "prices_include_vat": "Цена включает НДС",
+    },
+}
+LINE_LABELS: dict[str, dict[str, str]] = {
+    "receipt": {
+        "name": "Название",
+        "quantity": "Количество",
+        "price": "Цена",
+        "amount": "Сумма",
+        "discount": "Скидка",
+        "vat_rate": "Ставка НДС",
+        "vat_amount": "Сумма НДС",
+        "category_id": "Категория",
+    },
+    "z2": {
+        "line_no": "№ по порядку",
+        "name": "Наименование",
+        "nomenclature_number": "Номенклатурный номер",
+        "unit": "Единица измерения",
+        "qty_to_release": "Подлежит отпуску",
+        "qty_released": "Отпущено",
+        "price": "Цена",
+        "amount_with_vat": "Сумма с НДС",
+        "vat_amount": "Сумма НДС",
+        "vat_rate": "Ставка НДС",
+    },
+}
+
+
 class _HasPeriod(Protocol):
     @property
     def valid_from(self) -> date | None: ...
@@ -271,7 +341,11 @@ STATUS_NAMES: dict[Status, str] = {
 # Источники значений поля (PRD §5). Введённое человеком значение всегда уверенное.
 SOURCE_USER = "user"
 SOURCE_COMPUTED = "computed"
+SOURCE_OCR_LLM = "ocr_llm"
+SOURCE_OCR_RULES = "ocr_rules"
+SOURCE_QR = "qr"
 USER_CONFIDENCE = 1.0
+QR_CONFIDENCE = 1.0
 
 # Колонки document_lines, общие для чека и З-2.
 LINE_COLUMNS = (
@@ -368,13 +442,44 @@ def new_line_record(doc_type: str, line: BaseModel, position: int) -> LineRecord
     )
 
 
+def recognized_line_record(
+    doc_type: str,
+    values: Mapping[str, Any],
+    confidence: Mapping[str, float],
+    sources: Mapping[str, str],
+    position: int,
+) -> LineRecord:
+    """Строка, извлечённая из документа: значения по кодам полей с их уверенностью и
+    источником. Недостающее заполняется само, как у введённой вручную: количество в строке
+    чека равно 1, номер по порядку в З-2 равен позиции (источник computed)."""
+    values = dict(values)
+    confidence = dict(confidence)
+    sources = dict(sources)
+
+    if doc_type == "receipt" and "quantity" not in values:
+        values["quantity"] = Decimal(1).quantize(_THOUSANDTHS)
+        sources["quantity"] = SOURCE_COMPUTED
+        confidence["quantity"] = USER_CONFIDENCE
+    if doc_type == "z2" and "line_no" not in values:
+        values["line_no"] = position
+        sources["line_no"] = SOURCE_COMPUTED
+        confidence["line_no"] = USER_CONFIDENCE
+
+    return LineRecord(_to_columns(doc_type, values), confidence, sources)
+
+
 def expand_header(
     doc_type: str, stored_fields: Mapping[str, Any]
 ) -> dict[str, dict[str, Any]]:
-    """Все поля шапки типа документа: сохранённые как есть, остальные пустые."""
+    """Все поля шапки типа документа: сохранённые как есть, остальные пустые. У документа
+    без типа (загруженный файл, пока тип не выбран) полей нет."""
+    model = HEADER_MODELS.get(doc_type)
+
+    if model is None:
+        return {}
+
     return {
-        code: stored_fields.get(code) or _empty_field()
-        for code in HEADER_MODELS[doc_type].model_fields
+        code: stored_fields.get(code) or _empty_field() for code in model.model_fields
     }
 
 
@@ -384,7 +489,11 @@ def expand_line(
     confidence: Mapping[str, float],
     sources: Mapping[str, str],
 ) -> dict[str, dict[str, Any]]:
-    """Все поля строки типа документа по колонкам из базы, с кодами полей из PRD."""
+    """Все поля строки типа документа по колонкам из базы, с кодами полей из PRD. У документа
+    без типа строк нет."""
+    if doc_type not in LINE_MODELS:
+        return {}
+
     mapping = CODE_TO_COLUMN[doc_type]
     model = LINE_MODELS[doc_type].model_validate(
         {code: columns.get(column) for code, column in mapping.items()}
@@ -433,6 +542,18 @@ def _z2_columns(fields: Z2Fields) -> dict[str, Any]:
     }
 
 
+REGISTRY_COLUMN_NAMES = (
+    "doc_number",
+    "doc_date",
+    "issued_at",
+    "counterparty_name",
+    "counterparty_bin",
+    "fiscal_sign",
+    "total",
+    "vat_total",
+)
+
+
 def registry_columns(doc_type: str, stored_fields: Mapping[str, Any]) -> dict[str, Any]:
     """Колонки documents, дублирующие поля ради фильтров и сортировки реестра. Считаются
     из documents.fields при каждой записи и отдельно не меняются."""
@@ -443,6 +564,8 @@ def registry_columns(doc_type: str, stored_fields: Mapping[str, Any]) -> dict[st
             return _receipt_columns(ReceiptFields.model_validate(values))
         case "z2":
             return _z2_columns(Z2Fields.model_validate(values))
+        case "unknown":
+            return dict.fromkeys(REGISTRY_COLUMN_NAMES)
 
     raise ValueError(f"неизвестный тип документа: {doc_type}")
 
@@ -652,10 +775,26 @@ def plan_patch(
             if code not in fields_patch.model_fields_set:
                 continue
             new = new_json[code]
-            old = (stored_fields.get(code) or {}).get("value")
-            if new == old:
+            stored_item = stored_fields.get(code) or {}
+            old = stored_item.get("value")
+            # Присланное вычисленное значение пользователь принимает как своё: оно
+            # закрепляется (источник user, уверенность 1,0) и больше не пересчитывается.
+            accepted = (
+                new is not None
+                and new == old
+                and stored_item.get("source") == SOURCE_COMPUTED
+            )
+            if new == old and not accepted:
                 continue
-            audit.append(AuditDraft("field_changed", f"fields.{code}", old, new))
+            audit.append(
+                AuditDraft(
+                    "field_changed",
+                    f"fields.{code}",
+                    old,
+                    new,
+                    details={"accepted_computed": True} if accepted else None,
+                )
+            )
             if new is None:
                 new_fields.pop(code, None)
             else:
@@ -712,6 +851,15 @@ def plan_patch(
             for code, column in CODE_TO_COLUMN[doc_type].items():
                 old_value = old_line.columns.get(column)
                 new_value = values.get(code)
+
+                # Значение, которое система вычислила сама (ставка НДС строки З-2), не
+                # пропадает оттого, что клиент его не прислал: оно не правка пользователя.
+                if (
+                    new_value is None
+                    and old_value is not None
+                    and old_line.sources.get(code) == SOURCE_COMPUTED
+                ):
+                    values[code] = new_value = old_value
 
                 if old_value == new_value:
                     if new_value is not None:

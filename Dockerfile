@@ -1,5 +1,10 @@
 FROM python:3.12-slim
 WORKDIR /app
+# Tesseract нужен worker (резервный OCR и определение ориентации): языки rus, kaz, eng и osd.
+# Образ общий для api, bot и worker, лишние ~60 МБ api не мешают.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-rus tesseract-ocr-kaz tesseract-ocr-eng tesseract-ocr-osd \
+    && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY . .

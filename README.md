@@ -2,13 +2,13 @@
 
 # Receipts API
 
-A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Recognition from a photo is coming in later stages (see Plans): the service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`.
+A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Every document goes through automatic checks (arithmetic, VAT, BIN, duplicates), a person confirms it, and verified documents can be searched in a registry and exported to Excel. You can also upload photos, scans and PDFs of documents: they are stored, queued and picked up by a background worker (see "Uploading files" in the examples). A worker also reads the pictures: it straightens the photo, reads the text (the luna6 model, with Tesseract as the fallback), finds the type of the document, reads the QR code, extracts the fields with a language model (with a rule-based fallback) and gives every value a confidence (see "Recognition"). The service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`; the web interface and the Telegram bot are still to come (see Plans).
 
 Every user sees only their own documents. You sign in with email and password, and after that requests carry a JWT.
 
 ## Stack
 
-Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, Docker, pytest, pip-tools (dependency lock files).
+Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), OpenCV and numpy (preprocessing, QR codes), Tesseract (fallback OCR), luna6 and OpenAI over httpx (recognition), Docker, pytest, pip-tools (dependency lock files).
 
 ## Running it
 
@@ -26,7 +26,9 @@ Fill in the empty secrets in `.env`. Generate each one with `openssl rand -hex 3
 
 The passwords are inserted into connection addresses, so use letters and digits (the hex string from the command above is fine). If you pick a password by hand, encode special characters in it (`@` becomes `%40`). At startup the service checks the addresses and names the problem if one doesn't parse.
 
-`APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. `OPENAI_API_KEY` isn't used at this stage: parsing receipt text was removed, and recognition comes later.
+`APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. Recognition uses two outside services, both optional: `OPENAI_API_KEY` (and `OPENAI_BASE_URL`, `LLM_MODEL`) for the language model that extracts the fields, and `LUNA6_API_URL`, `LUNA6_API_KEY`, `LUNA6_MODEL` for the main OCR model. Without the OpenAI key the fields are extracted by rules ("fallback parse"), without luna6 settings the text is read by Tesseract ("fallback OCR"): the service works either way. **The pictures of the pages go to luna6 and the recognised text goes to OpenAI.** A Z-2 contains personal data (names of the people who sign it, a sole proprietor's IIN), and sending such data abroad is regulated by law, so settle that before you use real documents; the service doesn't hide anything from the outside services. `OCR_BUDGET_SECONDS` and `PARSE_BUDGET_SECONDS` (45 each) limit how long one document may wait for luna6 and for the model before the fallback takes over; `TESSERACT_LANGS` and `TESSERACT_CMD` configure the fallback OCR.
+
+Uploaded files go to MinIO. Set `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in `.env` (any values, the password at least 8 characters). Compose gives the app the same pair, and for a run without Docker put the same values into `S3_ACCESS_KEY` and `S3_SECRET_KEY`. The bucket (`S3_BUCKET`) is created on the first start. `WORKER_CONCURRENCY` (2 by default) is how many documents one worker processes at the same time.
 
 Then start everything in Docker:
 
@@ -34,7 +36,7 @@ Then start everything in Docker:
 docker compose up -d --build
 ```
 
-Compose starts the API on port 8000, the main database on 5432, the test database on 5433, Redis on 6379 and a separate Redis for tests on 6380. The databases and both Redis instances listen on `127.0.0.1` only, so nobody on the local network can reach them. Redis runs with a password and keeps its data in a volume. The test database lives in memory and is empty after every restart. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
+Compose starts the API on port 8000, the main database on 5432, the test database on 5433, Redis on 6379, a separate Redis for tests on 6380, MinIO on 9000 (its admin console is on 9001), a separate MinIO for tests on 9002 and two replicas of `worker`, the background processor of the queue. The databases, both Redis instances and both MinIO instances listen on `127.0.0.1` only, so nobody on the local network can reach them. Redis runs with a password and keeps its data in a volume. The test database lives in memory and is empty after every restart. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
 
 Postgres sets its password when the database is first created, and changing `POSTGRES_PASSWORD` later doesn't change it. If you ran the project before this setting existed, recreate the database with `docker compose down -v`. That deletes its data.
 
@@ -45,12 +47,16 @@ For development with auto-reload, run only the database and Redis in Docker and 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-docker compose up -d db cache_redis
+docker compose up -d db cache_redis minio
 alembic upgrade head
 fastapi dev api.py
+# in a second terminal:
+python worker.py
 ```
 
-In this mode the app takes the addresses from `.env`.
+In this mode the app takes the addresses from `.env`. Without `python worker.py` uploaded documents stay in the status "uploaded".
+
+The worker needs [Tesseract](https://github.com/tesseract-ocr/tesseract) with the language packs `rus`, `kaz`, `eng` and the orientation data `osd` (`apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-kaz tesseract-ocr-eng tesseract-ocr-osd`; the Docker image has them). On Windows install the build from UB Mannheim and add the `kaz` file to its `tessdata` folder; the program is found in `%LOCALAPPDATA%\Programs\Tesseract-OCR` or `Program Files`, or set `TESSERACT_CMD`. To try the recognition on one file without a database, run `python scripts/recognize_file.py photo.jpg` (add `--no-llm` or `--no-luna6` to skip the outside services).
 
 ## Authentication
 
@@ -128,12 +134,23 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | POST | /auth/logout | Sign out, revokes the refresh token | no |
 | GET | /me | Current user | yes |
 | POST | /documents | Enter a receipt or a Z-2 delivery note by hand | yes |
-| GET | /documents | Your documents, paginated, optionally of one type | yes |
+| POST | /documents/upload | Upload 1 to 20 files (JPG, PNG, HEIC, PDF): each becomes a document and is queued | yes |
+| GET | /documents | Registry: your documents with filters, search and sorting, paginated | yes |
 | GET | /documents/stats | Your spending by category over a period | yes |
 | GET | /documents/{id} | One of your documents: fields, lines, confidence and source of every value | yes |
 | PATCH | /documents/{id} | Edit the fields and lines of a document that needs review | yes |
 | DELETE | /documents/{id} | Delete one of your documents, returns 204 with no body | yes |
+| POST | /documents/{id}/confirm | Confirm a document and accept its warnings | yes |
 | POST | /documents/{id}/unconfirm | Return a verified document to review | yes |
+| POST | /documents/{id}/type | Choose the type (`receipt` or `z2`) of a document that needs review or failed; if its text is known, the fields are extracted again from it without new OCR | yes |
+| POST | /documents/{id}/reprocess | Recognise again: queues the document, keeps what you corrected and extracts the rest anew | yes |
+| POST | /documents/reprocess-degraded | Recognise again all your documents that were read by the fallback OCR or parsed by rules | yes |
+| POST | /documents/{id}/manual | Open a document whose processing failed for manual entry | yes |
+| GET | /documents/{id}/file | Download the original file | yes |
+| GET | /documents/{id}/pages/{n}/image | A page as PNG, `variant=original` or `processed` | yes |
+| GET | /documents/{id}/ocr-text | The recognised text, page by page | yes |
+| GET | /documents/{id}/export.xlsx | Download a verified document as Excel | yes |
+| GET | /exports/registry.xlsx | Download the registry of verified documents as Excel | yes |
 | GET | /documents/{id}/audit | Who changed what in a document, and when | yes |
 | GET | /vat-rates | VAT rates with the dates they apply | no |
 | POST | /categories | Create a category | yes |
@@ -145,14 +162,16 @@ Response codes:
 - 400: a line refers to a category or a VAT rate that doesn't exist;
 - 401: no token, a broken or expired token, a refresh token that is unknown, already used or expired, wrong email or password at sign-in, or the token's user no longer exists;
 - 404: the document doesn't exist or belongs to someone else;
-- 409: the email is already registered, or a category with that name already exists; the document was changed in another window (an old `version`); the action isn't available in the document's current status;
-- 422: the data failed validation (an amount with more than two decimals or above the limit, a quantity of zero or with more than three decimals, a BIN that isn't twelve digits, an impossible date, a field that belongs to the other document type, a category in a Z-2 line, more than 500 lines), or the period bounds have no time zone or the end comes before the start.
+- 409: the email is already registered, or a category with that name already exists; the document was changed in another window (an old `version`); the action isn't available in the document's current status; a document can't be confirmed until its warnings are accepted (the list is in `detail.warnings`);
+- 413: the body of an upload is too large;
+- 422: the data failed validation (an amount with more than two decimals or above the limit, a quantity of zero or with more than three decimals, a BIN that isn't twelve digits, an impossible date, a field that belongs to the other document type, a category in a Z-2 line, more than 500 lines), or the period bounds have no time zone or the end comes before the start, or required fields aren't filled in at confirmation, or there are no verified documents to export to Excel or more than 5000 of them, or an upload has no files or more than twenty;
+- 503: the file storage is down and an upload had no accepted file (the header `Retry-After: 30`), or a file can't be read from it.
 
 ## Examples
 
 All requests below are sent with the `Authorization` header.
 
-Entering a receipt. `type` is `receipt` or `z2`, `fields` holds the header fields and `lines` the lines. Everything is optional, so a half-filled draft can be saved. A field of the other type is a 422. A date and time without a time zone, as printed on a receipt, is read in `APP_TIMEZONE`, and one with a zone is converted to it. A line's `quantity` is 1 if you leave it out. `discount` on a line and on the receipt is optional, and the amount of a line is meant to be quantity × price − discount. The service doesn't check that the arithmetic and the total add up yet: automatic checks come in the next stage.
+Entering a receipt. `type` is `receipt` or `z2`, `fields` holds the header fields and `lines` the lines. Everything is optional, so a half-filled draft can be saved. A field of the other type is a 422. A date and time without a time zone, as printed on a receipt, is read in `APP_TIMEZONE`, and one with a zone is converted to it. A line's `quantity` is 1 if you leave it out. `discount` on a line and on the receipt is optional, and the amount of a line is meant to be quantity × price − discount. The service checks the arithmetic, the total, VAT, the BIN and more by itself (see "Checks" below), and computes an empty receipt total from the lines. With `confirm: true` the document is created verified straight away (see "Confirmation").
 
 You don't specify the owner; the service takes it from the token.
 
@@ -175,7 +194,7 @@ POST /documents
 }
 ```
 
-The response is the saved document. Every value comes with its confidence (0 to 1) and its source: `user` for what a person typed, `computed` for what the service filled in itself (the default quantity), and in later stages `ocr_llm`, `ocr_rules` and `qr`. All fields of the type are listed, the empty ones with nulls. Amounts and quantities are strings, so no precision is lost. `status_name` is the status in Russian for the interface. `checks` and `pages` stay empty until later stages.
+The response is the saved document. Every value comes with its confidence (0 to 1) and its source: `user` for what a person typed, `computed` for what the service filled in itself (the default quantity), and in later stages `ocr_llm`, `ocr_rules` and `qr`. All fields of the type are listed, the empty ones with nulls. Amounts and quantities are strings, so no precision is lost. `status_name` is the status in Russian for the interface. `registry` holds the columns of the registry table, the same for a receipt and a Z-2. `checks` are the results of the checks (see "Checks" below), and `pages` stay empty until files can be received.
 
 ```json
 201 Created
@@ -189,6 +208,10 @@ The response is the saved document. Every value comes with its confidence (0 to 
   "version": 1,
   "confirmed_at": null,
   "warnings_count": 0,
+  "registry": {
+    "doc_number": null, "doc_date": "2026-09-26", "counterparty_name": "Magnum",
+    "counterparty_bin": "000740001307", "total": "650.00", "vat_total": null
+  },
   "fields": {
     "seller_name": {"value": "Magnum", "confidence": 1.0, "source": "user"},
     "issued_at": {"value": "2026-09-26T19:12:03+05:00", "confidence": 1.0, "source": "user"},
@@ -208,12 +231,16 @@ The response is the saved document. Every value comes with its confidence (0 to 
       }
     }
   ],
-  "checks": [],
+  "checks": [
+    {"code": "REQUIRED_FIELDS", "result": "passed", "message": null, "fields": [], "details": null},
+    {"code": "LINES_TOTAL", "result": "passed", "message": null, "fields": [], "details": null},
+    {"code": "QR_MATCH", "result": "skipped", "message": "Сверка с QR-кодом недоступна", "fields": [], "details": null}
+  ],
   "pages": []
 }
 ```
 
-(The example is shortened: the real response lists every field.) A new document starts as `needs_review`. Confirming a document is a later stage, so for now only the receipts migrated from the old version are `verified`.
+(The example is shortened: the real response lists every field.) A new document starts as `needs_review`. Confirmation is described below: `POST /documents/{id}/confirm`, or `confirm: true` in the request itself.
 
 Entering a Z-2 delivery note. The field codes follow the form: `qty_released` is column 6, `amount_with_vat` column 8, `vat_amount` column 9, and `line_no` (column 1) is the position if you leave it out. A Z-2 line has no category. The organisation in the header of the form is the counterparty of the document. `vat_rate` is a code from `GET /vat-rates`.
 
@@ -239,10 +266,19 @@ POST /documents
 }
 ```
 
-Documents come back in pages; set the page size and offset with `limit` and `offset`. By default you get the twenty most recent documents, newest first. `type` keeps only receipts or only Z-2. The answer has `items`, with each document in full, and `total_count`, the number of documents that match.
+Documents come back as a registry: in pages, with filters, search and sorting. Set the page size and offset with `limit` (1 to 100, 20 by default) and `offset`. Filters:
+
+- `type` (`receipt`, `z2`), `status` (repeatable: `?status=needs_review&status=verified`), `source` (`web`, `telegram`, `manual`);
+- `date_from` and `date_to`: the document date, both bounds included (`date_to=2026-03-31` includes 31 March);
+- `counterparty`: twelve digits look for a BIN/IIN exactly, anything else is a part of the name, case-insensitive;
+- `q`: a case-insensitive search through the number, the counterparty's name and BIN and the line names (`%` and `_` are searched as they are);
+- `has_warnings` (`true` or `false`), `ids` (`?ids=3,5,8`);
+- `sort`: `date`, `uploaded_at` or `total`, with a minus for descending; `-uploaded_at` by default, newest first.
+
+The answer has `items`, with each document in full, `total_count`, the number of documents that match, and `verified_count`: how many of them (with the same filters but without `status`) would go to Excel: a number worth showing on the "Registry to Excel" button. Every document has a `registry` block with the columns of the table (number, date, counterparty, BIN/IIN and amounts), the same for a receipt and a Z-2.
 
 ```
-GET /documents?type=receipt&limit=20&offset=0
+GET /documents?status=needs_review&date_from=2026-03-01&date_to=2026-03-31&q=milk&sort=-total
 ```
 
 Editing a document. It works only while the status is `needs_review`, and the request has to say which `version` you saw. Only the fields you send change, and `null` clears a field. `lines` replaces the list: a line with an `id` is updated, one without an `id` is added, and one that isn't in the list is deleted. A line describes itself in full, so a value you leave out of it becomes empty. The response is the whole document after the change.
@@ -266,6 +302,41 @@ PATCH /documents/1
 - A request after which nothing differs from what is stored isn't a change: the version doesn't grow and the journal gets no entry.
 - A line `id` that isn't one of the document's lines, a repeated one, or a field the type doesn't have gives 422 with the place of the error, such as `["body", "lines", 0, "id"]`.
 - A category or a VAT rate that doesn't exist gives 400. The whole edit runs in one transaction, so nothing changes, journal included.
+
+Checks. Every time a document is created or changed, the service checks it again and puts the result in `checks`. A check has a code, a result (`passed`, `failed`, or `skipped` when there isn't enough data), a message in Russian and the paths of the fields it concerns, for example `fields.total` or `lines[2].amount`. `warnings_count` is the number of failed checks plus the number of doubtful fields, that is, those with a confidence below `CONFIDENCE_THRESHOLD` (0.8 by default).
+
+| Code | What it checks |
+|------|----------------|
+| `REQUIRED_FIELDS` | the required fields are filled in |
+| `LINE_ARITHMETIC` | for a receipt line, quantity × price − discount = amount. A cash register prints the amount rounded either to the tiyn or to whole tenge (weighed goods), so both roundings pass. Z-2 is strict: 0.01 ₸ |
+| `LINES_TOTAL` | the lines' sum less the receipt discount equals the total; for Z-2 the totals of columns 5, 6, 8 and 9 equal the sums of the lines |
+| `NO_LINES` | the document has no lines. A receipt without lines can be confirmed, but its amount doesn't reach the breakdown by category |
+| `VAT_AMOUNT` | a line's VAT equals the amount with VAT × p / (100 + p) for its rate p (zero for "no VAT" and "0%"); for a receipt, "of which VAT" equals the sum of the lines' VAT |
+| `VAT_RATE_DATE` | a line's rate was in force on the document date (12% until 31.12.2025, 16% from 01.01.2026) |
+| `BIN_CHECKSUM` | the BIN/IIN check digit |
+| `WORDS_MATCH` | Z-2: the amount and the quantity in words (Russian and Kazakh) equal the totals |
+| `QR_MATCH` | receipt: comparison with the QR code; always `skipped` for now, recognition will read QR codes |
+| `DATE_RANGE` | the date isn't before 01.01.2015 and isn't later than tomorrow |
+| `DUPLICATE` | "Looks like a duplicate of document No. N". For a receipt the fiscal sign matches, or the seller's BIN, number, date and total; for Z-2 the organisation's BIN (its name without a BIN), number and date. Only the later document gets the warning, and it is compared with documents in "needs review" and "verified" |
+
+The service computes some values itself, and their source is `computed`: an empty receipt total (the lines' sum less the discount), the Z-2 totals, the VAT rate of a Z-2 line from its amounts (a dash in column 9 means "no VAT", a zero means "0%") and the "price includes VAT" flag. A computed receipt total is shown as a doubtful field (confidence 0.5): check it against the paper receipt. If you send a computed field in a `PATCH`, it is pinned as entered by you (source `user`, confidence 1.0) and isn't recomputed any more. A cleared field is computed again.
+
+Checks are also recomputed without an edit of yours: when the VAT rate reference changes (`manage.py`), when a document that a duplicate warning pointed to is deleted, and when an edit of an earlier document makes a later one look like it. The document's version doesn't rise because of this. The checks of a verified document stay as they were until it is returned to review.
+
+Confirmation. A person confirms, and only the warnings they saw: `acknowledged_warnings` lists their codes. An up-to-date `version` is required.
+
+```json
+POST /documents/1/confirm
+
+{"version": 3, "acknowledged_warnings": ["LINES_TOTAL"]}
+```
+
+- 200: the document is `verified`, has `confirmed_at`, and the journal gets a `confirmed` entry with the list of accepted warnings.
+- 422: required fields aren't filled in, or the document has no type. `loc` names the field: `["fields", "issued_at"]` or `["lines", 0, "name"]`.
+- 409: there are failed checks that aren't in `acknowledged_warnings`. `detail.warnings` holds all current warnings (`code`, `message`, `fields`) so the interface can rebuild its dialog. If a new warning appeared while you were deciding, confirmation also returns 409. Doubtful (yellow) fields don't block confirmation. The same 409 comes for an old `version` and for a document that isn't in `needs_review`.
+- After "unconfirm" the warnings have to be accepted again.
+
+`POST /documents` accepts `confirm: true` and `acknowledged_warnings`: the document is created verified straight away, and if the rules are broken (422 or 409) it isn't created at all.
 
 Returning a verified document to review. Without it a verified document can't be edited.
 
@@ -324,7 +395,19 @@ GET /documents/stats?period_start=2026-09-01T00:00:00Z&period_end=2026-10-01T00:
 ]
 ```
 
-The start of the period is included and the end isn't. That way neighbouring periods don't overlap and a receipt on the boundary isn't counted twice. The period is compared by the receipt's date and time as a moment. Lines without a category get their own row with `category_name` set to `null`. Only verified receipts count; add `include_unverified=true` to include those that wait for review. Z-2 delivery notes, lines without an amount and other users' receipts are never counted.
+The start of the period is included and the end isn't. That way neighbouring periods don't overlap and a receipt on the boundary isn't counted twice. The period is compared by the receipt's date and time as a moment. Lines without a category get their own row with `category_name` set to `null`. Only verified receipts count; add `include_unverified=true` to include those that wait for review. Z-2 delivery notes, lines without an amount and other users' receipts are never counted. A discount on the whole receipt is spread over its lines in proportion to their amounts (the tiyn are divided without loss), so every category shows what was really spent. A receipt without lines goes to "no category" with its whole total.
+
+Excel export. Only verified documents are exported: the file goes on to other people, and a person must have confirmed the data in it.
+
+```
+GET /documents/1/export.xlsx
+GET /exports/registry.xlsx?date_from=2026-03-01&date_to=2026-03-31&type=receipt
+```
+
+- One document: a "Документ" sheet with "field, value" pairs on top (all the fields of the form for a Z-2) and the lines below with column headings. The file name is `Чек_55_2026-03-10.xlsx` or `З-2_7_2026-03-10.xlsx`, and without a number `Чек_<id>_<date>.xlsx`; Cyrillic goes into `Content-Disposition` through `filename*`. A document that isn't `verified` gives 409.
+- Registry: the sheets "Документы" and "Позиции" with no extra rows on top (they can be loaded into an accounting system) and a "Сведения" sheet with the export date, the filters and the number of exported and left-out documents, so it's clear why there are fewer than on screen. It takes the registry filters except `status`, `sort`, `limit` and `offset`. With no verified documents the answer is 422 "В выборке нет проверенных документов" (never an empty file), with more than 5000 it is 422 "Сузьте период: в выборке больше 5000 документов".
+- Amounts and quantities are numbers with the formats `#,##0.00` and `#,##0.###` (a Russian Excel separates thousands with a space), dates are Excel dates, and a receipt's time is shown in `APP_TIMEZONE`. The receipt discount and a line discount stand in a "Скидка" column as printed on paper: Excel doesn't spread them, unlike the spending summary. Rate and category names replace their codes. Headings are frozen and the tables have an autofilter.
+- Text is always stored as text: a line name "=1+1" from a recognised receipt won't turn into a formula. Control characters are stripped from text.
 
 VAT rates. The reference is shared by all users and has no roles, so it isn't changed through the public API. It's read with `GET /vat-rates` and changed with a command:
 
@@ -346,14 +429,49 @@ GET /vat-rates
 
 `valid_from` and `valid_to` are included in the period, and an empty one means no limit. Five rates are added by a migration: 12% until 31.12.2025, 16% and 5% from 01.01.2026, 0% and "no VAT".
 
+Uploading files. `files` is a multipart field with one to twenty files (JPG, PNG, HEIC or PDF, up to 10 MB each; a PDF up to 10 pages and not password protected; an image up to 50 megapixels). The format is read from the content, not from the name. The answer is `202` with a result for every file, in the order they were sent: `created`, `duplicate` (the same file was uploaded before, and the existing `document_id` comes back with its `document_status`) or `rejected` with the reason in `error`. If the storage is down and no file was accepted, the answer is `503` with `Retry-After: 30` and the same list. An accepted file becomes a document with the status "uploaded" and the type `unknown`. The worker decodes its pages and moves it to "needs review". Reading the fields from the picture is the next stage, so for now you choose the type and fill the fields in yourself.
+
+```bash
+curl -X POST http://127.0.0.1:8000/documents/upload \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "files=@receipt.jpg" -F "files=@invoice.pdf"
+```
+
+```json
+[
+  {"filename": "receipt.jpg", "result": "created", "document_id": 42, "document_status": null, "error": null},
+  {"filename": "invoice.pdf", "result": "rejected", "document_id": null, "document_status": null, "error": "PDF содержит больше 10 страниц"}
+]
+```
+
+What you can do with such a document. `POST /documents/{id}/type` with `{"version": 3, "type": "receipt"}` chooses the type; anything already filled in under the old type is replaced by empty fields. `POST /documents/{id}/reprocess` with `{"version": 3}` clears the fields and sends the document through the worker again; a type you chose stays, a type the system chose is forgotten. `POST /documents/{id}/manual` with `{"version": 3}` opens a document whose processing failed for manual entry. Each of them answers 409 for an old `version` or a wrong status. The original is at `GET /documents/{id}/file`, a page at `GET /documents/{id}/pages/1/image?variant=original`. A document entered by hand has no file, so `reprocess`, `file` and the images answer 409 or 404 for it.
+
+## Recognition
+
+A worker takes each uploaded document through these stages and saves the result of every one, so after a crash it continues with the first unfinished stage and doesn't call luna6 or the model again for the finished ones:
+
+1. **Preprocessing** of every page: the photo is turned upright (Tesseract finds the orientation), cropped to the sheet if the sheet takes at least a fifth of the frame, straightened, converted to grey with CLAHE. A page that is too small or blurry or dark gets a warning ("Low resolution…", "The photo is blurry, retake it if you can"), but the document is read anyway.
+2. **OCR**: luna6 reads the page (up to three pages at once, three attempts with 1 and 2 second pauses). Any failure sends the page to Tesseract, the fallback; the document is marked with `ocr_engine` `luna6`, `tesseract` or `mixed`. luna6 puts handwritten fragments between ⟦ ⟧ marks. If there is no text at all, the document gets the status "processing error" with the reason "No text found in the image".
+3. **QR code**: the pages are searched for the QR code of a fiscal data operator. The link is only parsed and never opened. Promotional QR codes (payment, loyalty) are ignored.
+4. **Type**: by marks in the text (RNM, FP, KKM / "Z-2", "отпуск разрешил"…), otherwise by the model, otherwise by the number of marks. A type you chose is never detected again.
+5. **Fields**: the model returns every field with its own confidence under a strict JSON schema (an answer off the schema is repeated once, two in a row switch to the fallback parse). The text is passed as data, with the instruction to ignore anything it says. If the model is down, rules extract the total, date, BIN/IIN and number with confidence 0.5 and no lines. Answers are cached for 24 hours.
+6. **Confidence** is the lowest of: the model's own estimate, 0.7 on a Tesseract page, 0.6 if the value isn't in the text or only in handwriting, and 0.4 if the field takes part in a failed check. The value from the QR code beats the one read from the photo (confidence 1.0, source `qr`; the photo's value stays in `qr.replaced`).
+7. **Checks** run as for any document, with three added ones: `QR_MATCH` (the receipt against its QR code), `RETURN_RECEIPT` (a return receipt would be counted as spending) and `MULTIPLE_DOCUMENTS` (the file seems to hold more than one document).
+
+The slow-service budget: 45 seconds to read the text and 45 to detect the type and parse; when it is spent the fallback starts at once, so a document never waits for minutes for a sluggish service.
+
+"Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends all the documents that were read in a fallback mode through the main pipeline again.
+
 ## Data schema
 
-Nine tables:
+Ten tables:
 
 - `users`: email (unique regardless of letter case), password hash, registration time;
-- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, later `web` and `telegram`), a version for edits, all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
+- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, `web`, later `telegram`), a version for edits, the uploaded file (name, format, SHA-256, number of pages), the number of the recognition run, who chose the type (`type_source`) and the reason of a processing error, the OCR engine and the parse mode, what recognition found besides the fields (QR data, flags), all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
 - `document_lines`: the lines of both types in one table, with the confidence and source of every value;
-- `document_pages` and `document_checks`: the pages of the source file and the results of automatic checks. They stay empty until later stages;
+- `document_pages`: one row per page of an uploaded file: the keys of the original and the processed image, the recognised text, the OCR engine and the quality warnings; written by the worker;
+- `document_stage_results`: the result of each recognition stage (QR code, type, extracted fields, and what to keep on recognising again) for a run number;
+- `document_checks`: the results of the checks, one row per check of a document (`details` holds the numbers of similar documents for `DUPLICATE`);
 - `document_audit`: the journal of changes;
 - `vat_rates`: the VAT rates and the dates they apply;
 - `categories`: the list of categories, shared by all users;
@@ -415,9 +533,31 @@ The category list is filled by a migration: sixteen categories, enough for an or
 
 **Receipts became documents without changing ids.** The migration moves every old receipt into a manual receipt document and every item into a line, with the same ids, and moves the sequences past them. So `downgrade` brings the old tables back exactly, and new documents don't clash with migrated ones. A receipt without a total goes to "needs review" instead of "verified", because the total is required for confirmation. `downgrade` stops without changing anything if a document doesn't fit the old tables (no date, a line without a name or with a zero amount, a number that is too large) and names the documents instead of losing data silently. Documents that aren't manual receipts (Z-2 and everything uploaded later) don't fit the old tables and stay.
 
-**Indexes.** The registry filters documents by owner and sorts them by creation time, the summary selects by the receipt's time, and later stages will filter by date and status and look for duplicates by fiscal sign or by BIN, number and date. All of these are indexed together with `user_id`. A search by part of a name uses a trigram index (`pg_trgm`), which works for Cyrillic and Kazakh letters too. Without indexes the database would read the whole table and check every row. With a thousand documents you won't notice; with a million it takes seconds. The price of an index is disk space and slightly slower inserts.
+**Indexes.** The registry filters documents by owner and sorts them by creation time, the summary selects by the receipt's time, and later stages will filter by date and status and look for duplicates by fiscal sign or by BIN, number and date. All of these are indexed together with `user_id`. A search by part of a name uses a trigram index (`pg_trgm`), which works for Cyrillic and Kazakh letters too. Without indexes the database would read the whole table and check every row. With a thousand documents you won't notice; with a million it takes seconds. The price of an index is disk space and slightly slower inserts. The `q` search runs as a union of queries, one per column, so each branch takes its own trigram index. The `scripts/bench_registry.py --confirm` script creates 100 000 documents and times the typical registry queries against the limit of 300 ms for a page of 100 documents.
 
-**What isn't supported yet.** A return receipt looks like an ordinary one, so its amount would be added to the spending instead of subtracted: refunds aren't supported. A discount on the whole receipt isn't spread over the lines, so the category summary adds up line amounts (each already net of its own discount) and can exceed the receipts' totals by the receipt-level discount.
+**Checks are not an edit.** The result lives in `document_checks` and the number of warnings in `documents.warnings_count`. A recheck doesn't raise the version and writes nothing to the journal. Checks are computed in the same transaction as the change, so a rollback removes them too. A verified document isn't rechecked: the person confirmed the picture they saw, and it can only be changed through "unconfirm".
+
+**A person confirms, and only what they saw.** Instead of an "accept all warnings" flag, the client sends the codes of the warnings from its dialog. If a new one appeared while they were deciding (say, the same receipt arrived and the document became "a duplicate"), confirmation answers 409 with a fresh list instead of accepting what wasn't seen. The journal holds exactly what was accepted.
+
+**Computed values never overwrite entered ones.** A total the service computed has the source `computed` and follows the lines. A total that was entered or pinned (you pin one by sending the computed value in a `PATCH`) is never recomputed, and a mismatch with the lines is caught by `LINES_TOTAL`. A computed receipt total is shown as doubtful: without checking it against the paper receipt, a typo in a line would go unnoticed.
+
+**Only the new document sees a duplicate.** The later document gets the warning and the original stays clean. If the original is deleted, or an edit stops two documents from looking alike, the warning goes away: deleting and editing recheck the documents that pointed to them. Locks are taken in ascending order of document number, so two simultaneous saves never wait for each other.
+
+**A document appears only after its file is stored.** At intake the format is read from the signature of the content (not from the name or `Content-Type`), and the size, the number of PDF pages, encryption and the size of an image come from headers only, so the API process never decodes a picture. The original goes to storage first. Then the document row and the journal entry are inserted in one transaction, and only after the commit the job goes to the queue. So there is never a document without a file, and the worker never looks for a row that isn't committed yet. Two simultaneous uploads of one file are settled by the unique index on the owner and the SHA-256: one document is created, the loser removes its object.
+
+**A damaged picture is found by the worker.** A photo cut off in transit has an intact header, so it passes intake. The worker finds the damage when it decodes the file, and the document becomes a processing error with the reason "Файл повреждён". Untrusted files are decoded only in the worker, never in the API.
+
+**The queue holds links, the database holds the truth.** The queue is a Redis Stream with a consumer group; retries wait in a sorted set until their time comes. Losing Redis loses no document: every minute a task puts documents that stayed "uploaded" for more than two minutes back into the queue, so after a flush all of them are processed. A job delivered twice does no harm, because a document is taken by a conditional `UPDATE` ("uploaded" to "recognising").
+
+**A worker writes a result only with its lease.** Taking a document sets a random lease on it, and the result is written only if the lease is still the same. If the document was deleted meanwhile, or taken from a stuck worker by the return task, the late result is dropped and the pages it already wrote are cleaned up. A job is acknowledged only after the result is saved; an unacknowledged one is taken over by another worker after five minutes. A document that nobody has touched for ten minutes while "recognising" goes back to the queue. A document taken more than six times without ever finishing is given up on, so one bad file can't kill workers forever.
+
+**Retries follow a table.** When the storage or the database fails, the document returns to the queue with a delay of 10, 20, 40, 80 and 160 seconds (plus or minus 20%), and after the sixth attempt it becomes a processing error whose text says what to press. Deleting a document is allowed in any status, including while it is processed.
+
+**Periodic tasks don't run twice.** Each one takes a PostgreSQL advisory lock for its transaction, so a second worker skips the run. Once a day expired refresh tokens and storage objects older than 24 hours that belong to no document (leftovers of interrupted uploads) are deleted.
+
+**A type chosen by a person is kept.** Without a recognised text the document has no type, so the person chooses it, and it is stored as chosen by the user. "Recognise again" clears the fields and edits but keeps that type, because a type the system got wrong once it would likely get wrong again.
+
+**What isn't supported yet.** A return receipt looks like an ordinary one, so its amount would be added to the spending instead of subtracted: refunds aren't supported. Comparison with the QR code (`QR_MATCH`) and the PRD rule that a field in a failed check gets a confidence of 0.4 arrive with recognition: for manually entered documents every value has a confidence of 1.0, and the checks themselves show the warnings.
 
 ## Logs
 
@@ -463,16 +603,16 @@ To have it run on its own, enable the hook once in your clone: `git config core.
 ## Tests
 
 ```bash
-docker compose up -d test_db test_redis
+docker compose up -d test_db test_redis test_minio
 pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. The tests can be started from any directory. A full run takes about 15 seconds.
+The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380, the test MinIO on 9002) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. The tests can be started from any directory. A full run takes about a minute.
 
-Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD` and `REDIS_PASSWORD` to be set there.
+Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` to be set there.
 
-Almost all tests are integration tests: real HTTP requests through `TestClient` against real Postgres and Redis. A rule of a schema is checked through the endpoint that uses it, not by a separate unit test. There are only a few unit tests, for logic that can't be reached through the API (secret masking, the table of status transitions, picking the VAT rate on a date). The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_vat_rates.py`, `test_system.py`) plus `test_config.py` and `test_logging.py`.
+Almost all tests are integration tests: real HTTP requests through `TestClient` against real Postgres and Redis. A rule of a schema is checked through the endpoint that uses it, not by a separate unit test. There are only a few unit tests, for logic that can't be reached through the API (secret masking, the table of status transitions, picking the VAT rate on a date, parsing money, BINs and numbers in words). The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_document_checks.py`, `test_document_confirm.py`, `test_documents_registry.py`, `test_exports.py`, `test_vat_rates.py`, `test_system.py`) plus `test_amounts.py` and `test_words.py` (money, BIN, numbers in words), `test_config.py` and `test_logging.py`.
 
 What's covered:
 
@@ -480,8 +620,16 @@ What's covered:
 - editing: single fields, clearing with `null`, replacing lines by id, reordering, what keeps its confidence and source, an old version (including two simultaneous edits of which exactly one goes through), a wrong status, and the rollback of the whole edit on a bad category or VAT rate;
 - deleting with the snapshot in the journal, unconfirming (including two simultaneous requests), and that the table of status transitions matches the specification;
 - the VAT rate reference, the `manage.py` command and picking the rate that applies on a date;
-- the spending summary: the period boundaries, statuses, and that Z-2 and other users' receipts are left out;
-- that `llm.py` and `cache.py` aren't connected to any route now and have no tests: stage 4 rewrites them together with recognition;
+- the spending summary: the period boundaries, statuses, spreading the receipt discount over categories without losing a tiyn, a receipt without lines, and that Z-2 and other users' receipts are left out;
+- the checks: each one on the examples from the spec (the two lines `2 × 150 = 300` and `1 × 200 = 210`, the BIN `000740001307`, a 12% rate before and after 01.01.2026, the amount in words), both roundings of a cash register, computed totals and rates, duplicates (including after the original is deleted or edited) and the recheck when the VAT reference changes;
+- confirmation: required fields, accepted and new warnings, accepting again after unconfirm, creating a verified document that leaves no trace on refusal, and a simultaneous confirm and edit;
+- the registry: every filter and sort, case-insensitive search and search with wildcards, the last day of a period and other users' documents;
+- Excel: the file opens again, numbers, dates and formats, the file name and `filename*`, only verified documents, the summary sheet, formula protection, and 422 instead of an empty or too large file;
+- recognition: retries and the circuit breaker, preprocessing (a page turned by 90° and 180°, a 7° tilt, a sheet on a dark table, the quality warnings), Tesseract (Russian, Kazakh, orientation), the luna6 client and the LLM client against a replaced server (two 503s and a success, a 400 without retries, an off-schema answer), the type detection, the rule-based parser, the confidence rules, the QR code (and that its link is never opened), the assembly of fields, the new checks, and the whole pipeline through the API: the fallback modes, an instruction hidden in the text, resuming after a crash without calling luna6 or the model again, recognising again with kept edits and the bulk action;
+- uploading: each format, the format taken from the content and not the name, every error text, the limits (10 MB, 10 pages, 20 files, 50 megapixels), duplicates (also in one request, from two users, after a delete and in a simultaneous race), a body that is too large, a down storage (503) and a down Redis (the upload still succeeds);
+- the storage client (retries with the delays of the spec, what counts as unavailable), the queue (one job to one consumer, taking over an unacknowledged job, a flushed Redis, delayed jobs) and original files and page images with their 404 and 503 cases;
+- the worker: processing, a damaged file, a job delivered twice, a document deleted before and during processing, a late result of a taken-over document, the retry delays, giving up after six attempts, the heartbeat and a graceful stop; the periodic tasks (a flushed Redis with ten waiting documents, stuck documents, two workers, orphan objects, expired tokens);
+- choosing a type, recognising again and filling in manually, including a competing confirm and recognise-again of which exactly one wins;
 - registration, sign-in, `/me`, token refresh, single use of a refresh token, an expired refresh token, sign-out, a duplicate email in any letter case, a too long email or password and a too short password;
 - that sign-in runs exactly one argon2 check whether the password is right or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
 - that every protected endpoint returns 401 without a token, and that a token signed with a different key, without `sub`, with a non-numeric `sub` or expired is rejected;
@@ -493,11 +641,12 @@ Before each test the tables and the cache are cleared. Before each test a user i
 
 ## Plans
 
-- Confirmation and automatic checks: arithmetic of lines and totals, VAT, the BIN check digit, the amount in words, duplicates.
-- The registry with search and filters, and the Excel export.
-- Receiving files (web upload and a Telegram bot) and recognition of a photo or a scan with OCR and a language model.
+- A Telegram bot as a second way to send documents.
+- Remembering how you fix a category, so the same item gets it next time.
+- A mode that never sends documents to outside services (Tesseract and rules only).
+- Checking the QR parameters and the operators' domains against real receipts (the evaluation set of the specification).
+- Measuring the upload of 20 files of 10 MB against a real MinIO: `scripts/bench_upload.py --confirm` (the server's own work takes about 0.8 s, writing to storage is added on top).
 - A web interface.
-- Scheduled cleanup of expired refresh tokens: an expired token is rejected, but it stays in the table.
 - Rate limiting for sign-in attempts.
 
 ## License

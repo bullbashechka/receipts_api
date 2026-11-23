@@ -4,6 +4,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -29,6 +31,76 @@ def test_start_with_short_jwt_secret_fails_and_does_not_print_it():
     assert "слишком короткий" in result.stderr
     assert secret not in result.stderr
     assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "1.5", "-0.2", "nan"])
+def test_start_with_bad_confidence_threshold_fails(value):
+    result = import_config(CONFIDENCE_THRESHOLD=value)
+
+    assert result.returncode != 0
+    assert "CONFIDENCE_THRESHOLD" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["S3_ENDPOINT_URL", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_BUCKET"],
+)
+def test_start_without_object_storage_settings_fails(name):
+    result = import_config(**{name: ""})
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_start_with_bad_s3_endpoint_fails_and_does_not_print_the_secret():
+    result = import_config(
+        S3_ENDPOINT_URL="ftp://minio:9000", S3_SECRET_KEY="distinctive-s3-secret"
+    )
+
+    assert result.returncode != 0
+    assert "S3_ENDPOINT_URL" in result.stderr
+    assert "distinctive-s3-secret" not in result.stderr
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-1", "33", "1.5"])
+def test_start_with_bad_worker_concurrency_fails(value):
+    result = import_config(WORKER_CONCURRENCY=value)
+
+    assert result.returncode != 0
+    assert "WORKER_CONCURRENCY" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LUNA6_TIMEOUT_SECONDS", "abc"),
+        ("LUNA6_TIMEOUT_SECONDS", "0"),
+        ("LLM_TIMEOUT_SECONDS", "-5"),
+        ("OCR_BUDGET_SECONDS", "nan"),
+        ("PARSE_BUDGET_SECONDS", "0"),
+        ("LUNA6_API_URL", "ftp://luna6.example"),
+        ("OPENAI_BASE_URL", "not a url"),
+        ("TESSERACT_LANGS", "rus kaz"),
+    ],
+    ids=lambda value: value,
+)
+def test_start_with_bad_recognition_settings_fails(name, value):
+    result = import_config(**{name: value})
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_recognition_settings_have_defaults_and_luna6_may_be_unset():
+    result = import_config(
+        LUNA6_API_URL="", LUNA6_API_KEY="", LUNA6_MODEL="", OPENAI_BASE_URL=""
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def parse_env_example() -> dict[str, str]:

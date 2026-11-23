@@ -1,3 +1,4 @@
+import itertools
 import os
 import secrets
 from collections.abc import Callable, Iterator
@@ -12,10 +13,13 @@ import pytest
 import redis
 from alembic import command
 from alembic.config import Config
+from fakes import FakeLLM, FakeLuna6
 from fastapi.testclient import TestClient
 
 from api import app
 from config import DATABASE_URL, REDIS_URL
+from deps import job_queue, storage
+from storage import StorageUnavailableError
 
 ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
 
@@ -25,6 +29,11 @@ redis_client = redis.Redis.from_url(REDIS_URL)
 @pytest.fixture(scope="session", autouse=True)
 def apply_migrations_head() -> None:
     command.upgrade(Config(str(ALEMBIC_INI)), "head")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def create_bucket() -> None:
+    storage.ensure_bucket()
 
 
 @pytest.fixture(scope="session")
@@ -46,6 +55,33 @@ def clean_db() -> Iterator[None]:
 @pytest.fixture(autouse=True)
 def clean_cache() -> None:
     redis_client.flushdb()
+
+
+@pytest.fixture(autouse=True)
+def fake_luna6(monkeypatch) -> FakeLuna6:
+    """luna6 в тестах подменена: по умолчанию отвечает нейтральным текстом без признаков
+    документа, как и положено сервису, которого в тестах нет. Тест настраивает ответ сам."""
+    import worker
+
+    fake = FakeLuna6()
+    monkeypatch.setattr(worker, "luna6_client", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def fake_llm(monkeypatch) -> FakeLLM:
+    """OpenAI в тестах подменён: по умолчанию тип «не удалось определить», поэтому документ
+    после обработки остаётся без полей, как и положено сервису, которого в тестах нет."""
+    import worker
+
+    fake = FakeLLM()
+    monkeypatch.setattr(worker, "llm_client", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def clean_storage(create_bucket) -> None:
+    storage.delete_prefix("")
 
 
 @pytest.fixture
@@ -127,6 +163,112 @@ def sql() -> Callable[..., list[tuple]]:
         with psycopg.connect(DATABASE_URL) as conn:
             cur = conn.execute(query, params)
             return cur.fetchall() if cur.description else []
+
+    return _run
+
+
+@pytest.fixture
+def insert_document(client: TestClient, sql) -> Callable[..., int]:
+    """Документ в нужном состоянии прямо в базе, как его оставляют приём файла и worker:
+    по умолчанию загруженный файл без типа. Владелец это текущий пользователь клиента,
+    если не указан user_id. Возвращает id."""
+
+    def _insert(
+        *,
+        status: str = "uploaded",
+        type: str = "unknown",
+        source: str = "web",
+        user_id: int | None = None,
+        sha256: str | None = None,
+        file_name: str | None = None,
+        file_format: str | None = None,
+        page_count: int | None = None,
+        last_error: str | None = None,
+    ) -> int:
+        owner = user_id if user_id is not None else client.get("/me").json()["id"]
+        ((document_id,),) = sql(
+            "INSERT INTO documents (user_id, type, status, source, sha256, file_name, "
+            "file_format, page_count, last_error) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id",
+            (
+                owner,
+                type,
+                status,
+                source,
+                sha256,
+                file_name,
+                file_format,
+                page_count,
+                last_error,
+            ),
+        )
+        return document_id
+
+    return _insert
+
+
+class BrokenRedis:
+    """Redis, который не отвечает на любые команды."""
+
+    def __getattr__(self, name):
+        def fail(*args, **kwargs):
+            raise redis.ConnectionError("down")
+
+        return fail
+
+
+@pytest.fixture
+def redis_down(monkeypatch) -> None:
+    """Очередь заданий не достаёт Redis; остальное работает."""
+    monkeypatch.setattr(job_queue, "client", BrokenRedis())
+
+
+@pytest.fixture
+def storage_down(monkeypatch) -> list[str]:
+    """Хранилище файлов не отвечает. Возвращает ключи, которые пытались записать."""
+    attempts: list[str] = []
+
+    def fail(key, *args, **kwargs):
+        attempts.append(key)
+        raise StorageUnavailableError("down")
+
+    monkeypatch.setattr(storage, "put", fail)
+    monkeypatch.setattr(storage, "get", fail)
+    return attempts
+
+
+@pytest.fixture
+def upload_document(client: TestClient) -> Callable[..., int]:
+    """Загружает файл через веб (по умолчанию разный JPEG каждый раз) и возвращает id."""
+    from make_files import jpeg
+
+    counter = itertools.count()
+
+    def _upload(name: str = "check.jpg", content: bytes | None = None) -> int:
+        body = content if content is not None else jpeg(64 + next(counter), 48)
+        response = client.post(
+            "/documents/upload",
+            files=[("files", (name, body, "application/octet-stream"))],
+        )
+        assert response.status_code == 202
+        assert response.json()[0]["result"] == "created", response.json()
+        return response.json()[0]["document_id"]
+
+    return _upload
+
+
+@pytest.fixture
+def process_jobs() -> Callable[[], int]:
+    """Обрабатывает всё, что лежит в очереди, как worker. Возвращает число заданий."""
+    import worker
+
+    def _run() -> int:
+        handled = 0
+        while batch := job_queue.read("test-worker", count=10):
+            for job in batch:
+                worker.handle_job(job)
+                handled += 1
+        return handled
 
     return _run
 

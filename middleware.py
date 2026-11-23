@@ -24,6 +24,11 @@ REQUEST_ID_PATTERN = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 UNMATCHED_PATH = "<unmatched>"
 
+# Предел размера тела запроса по пути (байты). Загрузка: 20 файлов по 10 МБ и запас на служебные
+# части multipart. Без предела клиент мог бы заставить сервер принять сколько угодно гигабайт,
+# прежде чем роут проверит число и размер файлов.
+BODY_LIMITS: dict[str, int] = {"/documents/upload": 20 * 10 * 1024 * 1024 + 1024 * 1024}
+
 
 def _route_template(scope: Scope) -> str:
     """Шаблон пути (/receipts/{receipt_id}), а не настоящий адрес: в нём могут быть
@@ -31,6 +36,45 @@ def _route_template(scope: Scope) -> str:
     route = scope.get("route")
     path = getattr(route, "path", None)
     return path if isinstance(path, str) else UNMATCHED_PATH
+
+
+class BodyLimitMiddleware:
+    """Отвечает 413 на тело больше предела BODY_LIMITS для пути. Размер берётся из
+    Content-Length, и тело при этом не читается. Если заголовка нет (тело частями), тело
+    считается по мере чтения и при превышении обрывается, как будто клиент отключился."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        limit = (
+            BODY_LIMITS.get(scope.get("path", "")) if scope["type"] == "http" else None
+        )
+
+        if limit is None or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        declared = Headers(scope=scope).get("content-length")
+        if declared is not None and declared.isdigit() and int(declared) > limit:
+            response = JSONResponse(
+                {"detail": "Запрос слишком большой"}, status_code=413
+            )
+            await response(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    return {"type": "http.disconnect"}
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 
 class RequestContextMiddleware:

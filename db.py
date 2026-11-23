@@ -1,5 +1,8 @@
+import json
+import re
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -8,6 +11,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from checks import CheckResult
 from documents import (
     LINE_COLUMNS,
     TRANSITIONS,
@@ -20,20 +24,27 @@ from documents import (
     expand_header,
     expand_line,
 )
+from handwriting import plain_text
 from logging_setup import get_request_id
 from models import (
     AuditEntryOut,
     CategoryOut,
+    CheckOut,
     DocumentListOut,
     DocumentOut,
     DocumentState,
     FieldValueOut,
     LineOut,
+    OcrPageOut,
+    OcrTextOut,
+    PageOut,
+    RegistryOut,
     Stat,
     UserLoginOut,
     UserOut,
     VatRateOut,
 )
+from stats import aggregate_expenses
 
 
 def save_category(conn: psycopg.Connection, name: str) -> CategoryOut:
@@ -207,9 +218,20 @@ _INSERT_LINE = (
     f"VALUES ({', '.join(['%s'] * (len(LINE_COLUMNS) + 4))})"
 )
 
+_REGISTRY_KEYS = (
+    "doc_number",
+    "doc_date",
+    "counterparty_name",
+    "counterparty_bin",
+    "total",
+    "vat_total",
+)
+
 _DOCUMENT_COLUMNS = (
-    "id, type, status, source, version, created_at, updated_at, confirmed_at, "
-    "warnings_count, fields"
+    "id, type, type_source, status, source, version, created_at, updated_at, "
+    "confirmed_at, warnings_count, file_name, file_format, page_count, run_number, "
+    "last_error AS failure_reason, ocr_engine, parse_mode, recognition, "
+    f"fields, {', '.join(_REGISTRY_KEYS)}"
 )
 
 
@@ -313,19 +335,178 @@ def _documents_out(
             )
         )
 
+    cur.execute(
+        """
+        SELECT document_id, code, result, message, fields, details
+        FROM document_checks
+        WHERE document_id = ANY(%s)
+        ORDER BY id
+        """,
+        (list(types),),
+    )
+
+    checks_by_document: dict[int, list[CheckOut]] = defaultdict(list)
+
+    for check in cur.fetchall():
+        checks_by_document[check["document_id"]].append(
+            CheckOut(
+                **{key: value for key, value in check.items() if key != "document_id"}
+            )
+        )
+
+    cur.execute(
+        """
+        SELECT document_id, page_number, ocr_engine, warnings
+        FROM document_pages
+        WHERE document_id = ANY(%s)
+        ORDER BY document_id, page_number
+        """,
+        (list(types),),
+    )
+
+    pages_by_document: dict[int, list[PageOut]] = defaultdict(list)
+
+    for page in cur.fetchall():
+        pages_by_document[page["document_id"]].append(
+            PageOut(
+                page_number=page["page_number"],
+                ocr_engine=page["ocr_engine"],
+                warnings=page["warnings"],
+            )
+        )
+
     documents = []
 
     for row in rows:
         header = expand_header(row["type"], row["fields"])
+        own = {
+            key: value
+            for key, value in row.items()
+            if key != "fields" and key not in _REGISTRY_KEYS
+        }
         documents.append(
             DocumentOut(
-                **{key: value for key, value in row.items() if key != "fields"},
+                **own,
+                registry=RegistryOut(**{key: row[key] for key in _REGISTRY_KEYS}),
                 fields={code: FieldValueOut(**item) for code, item in header.items()},
                 lines=lines_by_document.get(row["id"], []),
+                checks=checks_by_document.get(row["id"], []),
+                pages=pages_by_document.get(row["id"], []),
             )
         )
 
     return documents
+
+
+# Документ a это копия документа b (PRD §6.9, DUPLICATE, с отклонением из TASKS.md 2.3):
+# у чека совпадает фискальный признак либо БИН продавца, номер, дата и итог; у З-2 совпадают
+# БИН организации (а без БИНа её наименование без учёта регистра), номер и дата.
+_DUPLICATE_MATCH = """(
+    (a.type = 'receipt' AND (
+        (a.fiscal_sign IS NOT NULL AND b.fiscal_sign = a.fiscal_sign)
+        OR (a.counterparty_bin IS NOT NULL AND a.doc_number IS NOT NULL
+            AND a.doc_date IS NOT NULL AND a.total IS NOT NULL
+            AND b.counterparty_bin = a.counterparty_bin AND b.doc_number = a.doc_number
+            AND b.doc_date = a.doc_date AND b.total = a.total)))
+    OR (a.type = 'z2' AND a.doc_number IS NOT NULL AND a.doc_date IS NOT NULL
+        AND b.doc_number = a.doc_number AND b.doc_date = a.doc_date
+        AND CASE WHEN a.counterparty_bin IS NOT NULL
+                 THEN b.counterparty_bin = a.counterparty_bin
+                 ELSE a.counterparty_name IS NOT NULL
+                      AND lower(b.counterparty_name) = lower(a.counterparty_name)
+            END)
+)"""
+
+
+def fetch_duplicate_ids(conn: psycopg.Connection, document_id: int) -> list[int]:
+    """Более ранние документы того же пользователя и типа, на которые документ похож.
+    Сравниваются документы «на проверке» и «проверен»: у загруженных и упавших нет полей.
+    Замечание получает только более поздний документ, поэтому смотрим только назад."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT b.id
+            FROM documents a
+            JOIN documents b ON b.user_id = a.user_id AND b.type = a.type
+                AND b.id < a.id AND b.status IN ('needs_review', 'verified')
+            WHERE a.id = %s AND {_DUPLICATE_MATCH}
+            ORDER BY b.id
+            """,
+            (document_id,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def fetch_dependent_ids(
+    conn: psycopg.Connection, document_id: int, user_id: int, deleted: bool
+) -> list[int]:
+    """Документы «на проверке», у которых результат DUPLICATE мог измениться из-за
+    документа document_id: те, у кого замечание на него ссылается, и (если документ не
+    удалён) более поздние, которые на него теперь похожи."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT d.id
+            FROM document_checks c
+            JOIN documents d ON d.id = c.document_id
+            WHERE c.code = 'DUPLICATE' AND c.details @> %s
+            AND d.user_id = %s AND d.status = 'needs_review'
+            """,
+            (Jsonb({"document_ids": [document_id]}), user_id),
+        )
+        ids = {row[0] for row in cur.fetchall()}
+
+        if not deleted:
+            cur.execute(
+                f"""
+                SELECT a.id
+                FROM documents a
+                JOIN documents b ON b.user_id = a.user_id AND b.type = a.type
+                    AND b.id < a.id
+                WHERE b.id = %s AND a.status = 'needs_review' AND {_DUPLICATE_MATCH}
+                """,
+                (document_id,),
+            )
+            ids |= {row[0] for row in cur.fetchall()}
+
+    return sorted(ids)
+
+
+def replace_checks(
+    conn: psycopg.Connection,
+    document_id: int,
+    results: Sequence[CheckResult],
+    warnings_count: int,
+) -> None:
+    """Записывает результаты проверок вместо прежних и число замечаний документа. Версию
+    документа не меняет: проверки это производная от данных, а не правка."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM document_checks WHERE document_id = %s", (document_id,)
+        )
+
+        cur.executemany(
+            """
+            INSERT INTO document_checks (document_id, code, result, message, fields, details)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    document_id,
+                    result.code,
+                    result.result,
+                    result.message,
+                    Jsonb(result.fields),
+                    _jsonb(result.details),
+                )
+                for result in results
+            ],
+        )
+
+        cur.execute(
+            "UPDATE documents SET warnings_count = %s WHERE id = %s",
+            (warnings_count, document_id),
+        )
 
 
 def fetch_document(
@@ -352,45 +533,144 @@ def fetch_document(
     return document
 
 
+@dataclass(frozen=True)
+class RegistryFilter:
+    """Фильтры реестра (PRD §6.15). Пустые не применяются."""
+
+    doc_type: str | None = None
+    statuses: Sequence[str] | None = None
+    source: str | None = None
+    date_from: date | None = None
+    date_to: date | None = None
+    counterparty: str | None = None
+    q: str | None = None
+    has_warnings: bool | None = None
+    ids: Sequence[int] | None = None
+
+
+_BIN = re.compile(r"\d{12}")
+
+# Сортировка реестра: ключ параметра sort без знака минус -> колонка.
+SORT_COLUMNS = {"date": "d.doc_date", "uploaded_at": "d.created_at", "total": "d.total"}
+
+
+def _like(text: str) -> str:
+    """Шаблон ILIKE для подстроки: %, _ и \\ в тексте ищутся как обычные символы."""
+    escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+def _registry_where(
+    user_id: int, filters: RegistryFilter, with_statuses: bool = True
+) -> tuple[str, list[Any]]:
+    clauses = ["d.user_id = %s"]
+    params: list[Any] = [user_id]
+
+    if filters.doc_type is not None:
+        clauses.append("d.type = %s")
+        params.append(filters.doc_type)
+    if with_statuses and filters.statuses:
+        clauses.append("d.status = ANY(%s)")
+        params.append(list(filters.statuses))
+    if filters.source is not None:
+        clauses.append("d.source = %s")
+        params.append(filters.source)
+    if filters.date_from is not None:
+        clauses.append("d.doc_date >= %s")
+        params.append(filters.date_from)
+    if filters.date_to is not None:
+        clauses.append("d.doc_date <= %s")
+        params.append(filters.date_to)
+    if filters.counterparty:
+        # 12 цифр это БИН/ИИН и он ищется точно, иначе это часть наименования.
+        if _BIN.fullmatch(filters.counterparty):
+            clauses.append("d.counterparty_bin = %s")
+            params.append(filters.counterparty)
+        else:
+            clauses.append("d.counterparty_name ILIKE %s")
+            params.append(_like(filters.counterparty))
+    if filters.q:
+        # Объединение отдельных запросов, а не OR по полям: у каждого поля свой триграммный
+        # индекс, и планировщик берёт его только в запросе по одному полю. Подзапрос
+        # считается один раз, а не для каждого документа, как было бы с EXISTS.
+        clauses.append(
+            """d.id IN (
+                SELECT id FROM documents WHERE user_id = %s AND doc_number ILIKE %s
+                UNION SELECT id FROM documents
+                      WHERE user_id = %s AND counterparty_name ILIKE %s
+                UNION SELECT id FROM documents
+                      WHERE user_id = %s AND counterparty_bin ILIKE %s
+                UNION SELECT l.document_id FROM document_lines l
+                      JOIN documents x ON x.id = l.document_id
+                      WHERE x.user_id = %s AND l.name ILIKE %s)"""
+        )
+        pattern = _like(filters.q)
+        for _ in range(4):
+            params += [user_id, pattern]
+    if filters.has_warnings is not None:
+        clauses.append(
+            "d.warnings_count > 0" if filters.has_warnings else "d.warnings_count = 0"
+        )
+    if filters.ids is not None:
+        clauses.append("d.id = ANY(%s)")
+        params.append(list(filters.ids))
+
+    return " AND ".join(clauses), params
+
+
 def fetch_documents(
     conn: psycopg.Connection,
     user_id: int,
-    doc_type: str | None,
+    filters: RegistryFilter,
+    sort: str,
     limit: int,
     offset: int,
 ) -> DocumentListOut:
+    """Страница реестра. Строки документов читаются вторым запросом на всю страницу.
+    sort: date, uploaded_at или total, с «-» в начале для убывания."""
+    column = SORT_COLUMNS[sort.lstrip("-")]
+    direction = "DESC" if sort.startswith("-") else "ASC"
+
+    where, params = _registry_where(user_id, filters)
+    verified_where, verified_params = _registry_where(
+        user_id, filters, with_statuses=False
+    )
+
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             f"""
             SELECT {_DOCUMENT_COLUMNS}
-            FROM documents
-            WHERE user_id = %s
-            AND (%s::text IS NULL OR type = %s)
-            ORDER BY created_at DESC, id DESC
+            FROM documents d
+            WHERE {where}
+            ORDER BY {column} {direction} NULLS LAST, d.id {direction}
             LIMIT %s OFFSET %s
             """,
-            (user_id, doc_type, doc_type, limit, offset),
+            [*params, limit, offset],
         )
 
         rows = cur.fetchall()
         documents = _documents_out(cur, rows)
 
+        cur.execute(f"SELECT count(*) AS n FROM documents d WHERE {where}", params)
+        total_count = cur.fetchone()
+
         cur.execute(
-            """
-            SELECT count(*) AS total_count
-            FROM documents
-            WHERE user_id = %s
-            AND (%s::text IS NULL OR type = %s)
+            f"""
+            SELECT count(*) AS n FROM documents d
+            WHERE {verified_where} AND d.status = 'verified'
             """,
-            (user_id, doc_type, doc_type),
+            verified_params,
         )
+        verified_count = cur.fetchone()
 
-        counted = cur.fetchone()
-
-    if counted is None:
+    if total_count is None or verified_count is None:
         raise RuntimeError("count не вернул строку")
 
-    return DocumentListOut(items=documents, total_count=counted["total_count"])
+    return DocumentListOut(
+        items=documents,
+        total_count=total_count["n"],
+        verified_count=verified_count["n"],
+    )
 
 
 def save_audit(
@@ -473,7 +753,8 @@ def lock_document(
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
-            SELECT type, status, version, fields
+            SELECT type, type_source, source, file_format, status, version, fields,
+                   recognition
             FROM documents
             WHERE id = %s
             AND user_id = %s
@@ -527,7 +808,8 @@ def apply_patch(
             UPDATE documents
             SET fields = %s, doc_number = %s, doc_date = %s, issued_at = %s,
                 counterparty_name = %s, counterparty_bin = %s, fiscal_sign = %s,
-                total = %s, vat_total = %s, version = version + 1, updated_at = now()
+                total = %s, vat_total = %s, version = version + 1, updated_at = now(),
+                lines_edited = lines_edited OR %s
             WHERE id = %s
             """,
             (
@@ -540,6 +822,7 @@ def apply_patch(
                 registry["fiscal_sign"],
                 registry["total"],
                 registry["vat_total"],
+                bool(plan.delete_line_ids or plan.update_lines or plan.insert_lines),
                 document_id,
             ),
         )
@@ -578,6 +861,693 @@ def apply_patch(
                 for position, record in plan.insert_lines
             ],
         )
+
+
+def save_derived(
+    conn: psycopg.Connection,
+    document_id: int,
+    fields: dict[str, Any],
+    registry: dict[str, Any],
+    line_updates: Sequence[tuple[int, int, LineRecord]],
+) -> None:
+    """Записывает вычисленные системой значения (итоги, ставки НДС). В отличие от
+    apply_patch не поднимает версию и не пишет в журнал: это не правка пользователя.
+    Вызывается под блокировкой lock_document."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET fields = %s, doc_number = %s, doc_date = %s, issued_at = %s,
+                counterparty_name = %s, counterparty_bin = %s, fiscal_sign = %s,
+                total = %s, vat_total = %s
+            WHERE id = %s
+            """,
+            (
+                Jsonb(fields),
+                registry["doc_number"],
+                registry["doc_date"],
+                registry["issued_at"],
+                registry["counterparty_name"],
+                registry["counterparty_bin"],
+                registry["fiscal_sign"],
+                registry["total"],
+                registry["vat_total"],
+                document_id,
+            ),
+        )
+
+        cur.executemany(
+            _UPDATE_LINE,
+            [
+                (
+                    position,
+                    *(record.columns[column] for column in LINE_COLUMNS),
+                    Jsonb(record.confidence),
+                    Jsonb(record.sources),
+                    line_id,
+                    document_id,
+                )
+                for line_id, position, record in line_updates
+            ],
+        )
+
+
+@dataclass(frozen=True)
+class ClaimedDocument:
+    """Документ, который worker взял в работу. lease это метка захвата: результат
+    записывается только с ней."""
+
+    id: int
+    user_id: int
+    type: str
+    type_source: str
+    source: str
+    file_format: str | None
+    attempts: int
+    lease: str
+    run_number: int
+    page_count: int | None
+
+
+def claim_document(
+    conn: psycopg.Connection, document_id: int
+) -> ClaimedDocument | None:
+    """Условный переход «загружен» → «распознаётся» (PRD §7.1). None, если документа нет
+    или он уже в работе или обработан: сообщение тогда подтверждают без действий.
+
+    attempts считает захваты: документ, который раз за разом убивает обработчик, не должен
+    возвращаться в очередь бесконечно."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'processing', processing_lease = gen_random_uuid(),
+                heartbeat_at = now(), processing_started_at = now(),
+                attempts = attempts + 1, version = version + 1, updated_at = now(),
+                confirmed_at = NULL, confirmed_by = NULL
+            WHERE id = %s AND status = 'uploaded'
+            RETURNING id, user_id, type, type_source, source, file_format, attempts,
+                      processing_lease::text AS lease, run_number, page_count
+            """,
+            (document_id,),
+        )
+        row = cur.fetchone()
+
+    return None if row is None else ClaimedDocument(**row)
+
+
+def release_for_retry(
+    conn: psycopg.Connection, document_id: int, lease: str, delay_seconds: float
+) -> bool:
+    """Возвращает документ в «загружен» с задержкой: задача возврата не тронет его, пока она
+    не пройдёт. False, если документ уже не за этим обработчиком."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'uploaded', processing_lease = NULL, heartbeat_at = NULL,
+                queued_at = now() + make_interval(secs => %s),
+                version = version + 1, updated_at = now()
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            """,
+            (delay_seconds, document_id, lease),
+        )
+        return cur.rowcount == 1
+
+
+@dataclass(frozen=True)
+class RecognizedDocument:
+    """Результат распознавания, который записывается в документ целиком."""
+
+    type: str
+    fields: dict[str, Any]
+    registry: dict[str, Any]
+    lines: Sequence[LineRecord]
+    ocr_engine: str | None
+    parse_mode: str | None
+    recognition: dict[str, Any]
+    # Строки взяты из правок пользователя (при «Распознать заново»), а не из распознавания.
+    lines_edited: bool = False
+
+
+def finish_processing(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    failure: str | None,
+    pages: list[tuple[int, str]] | None = None,
+    page_count: int | None = None,
+    recognized: RecognizedDocument | None = None,
+) -> bool:
+    """Записывает итог обработки: «требует проверки» (с распознанными полями, если они есть)
+    или «ошибка обработки» с причиной. Работает только с меткой захвата: если документ удалили
+    или забрал другой обработчик, ничего не пишется и возвращается False.
+
+    pages=None оставляет страницы как есть: конвейер записывает их по мере работы
+    (save_page). Список страниц задаёт их целиком (заглушка этапа 3 и тесты)."""
+    status = "failed" if failure else "needs_review"
+    if pages is not None:
+        page_count = len(pages)
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = %s, last_error = %s, processing_lease = NULL, heartbeat_at = NULL,
+                processed_at = now(), version = version + 1, updated_at = now(),
+                page_count = CASE WHEN %s::int > 0 THEN %s::int ELSE page_count END
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            """,
+            (status, failure, page_count, page_count, document_id, lease),
+        )
+
+        if cur.rowcount != 1:
+            return False
+
+        if recognized is not None:
+            cur.execute(
+                """
+                UPDATE documents
+                SET type = %s, fields = %s, doc_number = %s, doc_date = %s,
+                    issued_at = %s, counterparty_name = %s, counterparty_bin = %s,
+                    fiscal_sign = %s, total = %s, vat_total = %s, ocr_engine = %s,
+                    parse_mode = %s, recognition = %s, lines_edited = %s
+                WHERE id = %s
+                """,
+                (
+                    recognized.type,
+                    Jsonb(recognized.fields),
+                    recognized.registry["doc_number"],
+                    recognized.registry["doc_date"],
+                    recognized.registry["issued_at"],
+                    recognized.registry["counterparty_name"],
+                    recognized.registry["counterparty_bin"],
+                    recognized.registry["fiscal_sign"],
+                    recognized.registry["total"],
+                    recognized.registry["vat_total"],
+                    recognized.ocr_engine,
+                    recognized.parse_mode,
+                    Jsonb(recognized.recognition),
+                    recognized.lines_edited,
+                    document_id,
+                ),
+            )
+            cur.execute(
+                "DELETE FROM document_lines WHERE document_id = %s", (document_id,)
+            )
+            cur.executemany(
+                _INSERT_LINE,
+                [
+                    (
+                        document_id,
+                        position,
+                        *(line.columns[column] for column in LINE_COLUMNS),
+                        Jsonb(line.confidence),
+                        Jsonb(line.sources),
+                    )
+                    for position, line in enumerate(recognized.lines, start=1)
+                ],
+            )
+
+        if pages is not None:
+            cur.execute(
+                "DELETE FROM document_pages WHERE document_id = %s AND page_number > %s",
+                (document_id, len(pages)),
+            )
+            cur.executemany(
+                """
+                INSERT INTO document_pages (document_id, page_number, original_key)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (document_id, page_number)
+                DO UPDATE SET original_key = EXCLUDED.original_key
+                """,
+                [(document_id, number, key) for number, key in pages],
+            )
+
+    return True
+
+
+# --- промежуточные результаты конвейера (PRD §7.1): все записи только с меткой захвата ---
+
+
+@dataclass(frozen=True)
+class PageState:
+    number: int
+    original_key: str | None
+    processed_key: str | None
+    ocr_text: str | None
+    ocr_engine: str | None
+    warnings: list[str]
+
+
+def fetch_page_states(conn: psycopg.Connection, document_id: int) -> list[PageState]:
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT page_number AS number, original_key, processed_key, ocr_text,
+                   ocr_engine, warnings
+            FROM document_pages WHERE document_id = %s ORDER BY page_number
+            """,
+            (document_id,),
+        )
+        return [PageState(**row) for row in cur.fetchall()]
+
+
+def save_page(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    number: int,
+    original_key: str,
+    processed_key: str,
+    warnings: list[str],
+) -> bool:
+    """Страница записана в хранилище: сохраняет ключи и предупреждения о качестве. Уже
+    распознанный текст страницы не трогает. False, если документ уже не за этим обработчиком."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO document_pages
+                (document_id, page_number, original_key, processed_key, warnings)
+            SELECT id, %s, %s, %s, %s FROM documents
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            ON CONFLICT (document_id, page_number) DO UPDATE
+            SET original_key = EXCLUDED.original_key,
+                processed_key = EXCLUDED.processed_key,
+                warnings = EXCLUDED.warnings
+            """,
+            (number, original_key, processed_key, Jsonb(warnings), document_id, lease),
+        )
+        return cur.rowcount == 1
+
+
+def save_page_text(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    number: int,
+    text: str,
+    engine: str,
+) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE document_pages AS page
+            SET ocr_text = %s, ocr_engine = %s
+            FROM documents AS doc
+            WHERE page.document_id = doc.id AND page.page_number = %s
+              AND doc.id = %s AND doc.processing_lease = %s::uuid
+              AND doc.status = 'processing'
+            """,
+            (text, engine, number, document_id, lease),
+        )
+        return cur.rowcount == 1
+
+
+def fetch_stage_results(
+    conn: psycopg.Connection, document_id: int, run_number: int
+) -> dict[str, Any]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT stage, result FROM document_stage_results "
+            "WHERE document_id = %s AND run_number = %s",
+            (document_id, run_number),
+        )
+        return {stage: result for stage, result in cur.fetchall()}
+
+
+def save_stage_result(
+    conn: psycopg.Connection,
+    document_id: int,
+    lease: str,
+    *,
+    run_number: int,
+    stage: str,
+    result: Any,
+) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO document_stage_results (document_id, run_number, stage, result)
+            SELECT id, %s, %s, %s FROM documents
+            WHERE id = %s AND processing_lease = %s::uuid AND status = 'processing'
+            ON CONFLICT (document_id, run_number, stage)
+            DO UPDATE SET result = EXCLUDED.result, created_at = now()
+            """,
+            (run_number, stage, Jsonb(result), document_id, lease),
+        )
+        return cur.rowcount == 1
+
+
+def touch_documents(conn: psycopg.Connection, leases: list[str]) -> None:
+    """Отметка активности: документы в работе не считаются зависшими (PRD §7.1)."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE documents SET heartbeat_at = now() "
+            "WHERE processing_lease = ANY(%s::uuid[])",
+            (leases,),
+        )
+
+
+# Документ без полей: так он выглядит после смены типа и перед повторным распознаванием.
+_CLEARED = """
+    fields = '{}'::jsonb, doc_number = NULL, doc_date = NULL, issued_at = NULL,
+    counterparty_name = NULL, counterparty_bin = NULL, fiscal_sign = NULL,
+    total = NULL, vat_total = NULL, warnings_count = 0, last_error = NULL,
+    confirmed_at = NULL, confirmed_by = NULL, version = version + 1, updated_at = now()
+"""
+
+
+def _clear_content(
+    cur: psycopg.Cursor[Any], document_id: int, with_pages: bool = False
+) -> None:
+    cur.execute("DELETE FROM document_lines WHERE document_id = %s", (document_id,))
+    cur.execute("DELETE FROM document_checks WHERE document_id = %s", (document_id,))
+    if with_pages:
+        cur.execute("DELETE FROM document_pages WHERE document_id = %s", (document_id,))
+
+
+def change_type(conn: psycopg.Connection, document_id: int, new_type: str) -> bool:
+    """Тип выбран человеком: поля, строки и проверки прежнего типа заменяются пустыми
+    (PRD §6.6). Если у документа есть распознанный текст, он снова уходит в очередь («загружен»):
+    worker извлечёт поля нового типа из сохранённого текста без нового OCR. Иначе полей
+    не из чего извлекать, и документ остаётся «требует проверки» с пустыми полями.
+    Возвращает True, если документ поставлен в очередь (после коммита нужно поставить задание).
+    Вызывается под lock_document."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM document_pages
+                WHERE document_id = %s AND ocr_text IS NOT NULL AND btrim(ocr_text) <> ''
+            )
+            """,
+            (document_id,),
+        )
+        row = cur.fetchone()
+        has_text = bool(row and row[0])
+
+        if has_text:
+            cur.execute(
+                f"""
+                UPDATE documents
+                SET type = %s, type_source = 'user', status = 'uploaded', queued_at = now(),
+                    attempts = 0, processing_lease = NULL, heartbeat_at = NULL,
+                    processing_started_at = NULL, processed_at = NULL,
+                    recognition = NULL, parse_mode = NULL, lines_edited = false,
+                    {_CLEARED}
+                WHERE id = %s
+                """,
+                (new_type, document_id),
+            )
+            cur.execute(
+                "DELETE FROM document_stage_results "
+                "WHERE document_id = %s AND stage IN ('extract', 'kept')",
+                (document_id,),
+            )
+        else:
+            cur.execute(
+                f"""
+                UPDATE documents
+                SET type = %s, type_source = 'user', status = 'needs_review', {_CLEARED}
+                WHERE id = %s
+                """,
+                (new_type, document_id),
+            )
+        _clear_content(cur, document_id)
+
+    return has_text
+
+
+def _json_safe(value: Any) -> Any:
+    """Значения строк (Decimal, даты) в виде, который принимает JSONB."""
+    return json.loads(json.dumps(value, default=str))
+
+
+@dataclass(frozen=True)
+class Restart:
+    run_number: int
+    kept_fields: int
+    kept_lines: bool
+
+
+def restart_recognition(conn: psycopg.Connection, document_id: int) -> Restart:
+    """«Распознать заново» (PRD §6.10): документ снова «загружен», номер прогона растёт, всё
+    извлечённое удаляется. Исправленное человеком сохраняется: поля с источником user и, если
+    он менял строки, строки (этап `kept`, их вернёт worker, когда тип совпадёт). Тип, который
+    выбрал человек, остаётся, определённый системой сбрасывается. Вызывается под lock_document."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT type, fields, lines_edited FROM documents WHERE id = %s",
+            (document_id,),
+        )
+        before = cur.fetchone()
+        if before is None:
+            raise RuntimeError("документ исчез под блокировкой")
+
+        kept_fields = {
+            code: item
+            for code, item in before["fields"].items()
+            if item.get("source") == "user"
+        }
+        kept_lines: list[dict[str, Any]] | None = None
+        if before["lines_edited"]:
+            cur.execute(
+                f"""
+                SELECT confidence, sources, {", ".join(LINE_COLUMNS)}
+                FROM document_lines WHERE document_id = %s ORDER BY position
+                """,
+                (document_id,),
+            )
+            kept_lines = [
+                {
+                    "columns": _json_safe(
+                        {column: row[column] for column in LINE_COLUMNS}
+                    ),
+                    "confidence": row["confidence"],
+                    "sources": row["sources"],
+                }
+                for row in cur.fetchall()
+            ]
+
+        cur.execute(
+            f"""
+            UPDATE documents
+            SET status = 'uploaded',
+                type = CASE WHEN type_source = 'user' THEN type ELSE 'unknown' END,
+                run_number = run_number + 1, attempts = 0, queued_at = now(),
+                processing_lease = NULL, heartbeat_at = NULL,
+                processing_started_at = NULL, processed_at = NULL,
+                ocr_engine = NULL, parse_mode = NULL, recognition = NULL,
+                lines_edited = false, {_CLEARED}
+            WHERE id = %s
+            RETURNING run_number
+            """,
+            (document_id,),
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("документ исчез под блокировкой")
+        run_number = int(row["run_number"])
+
+        _clear_content(cur, document_id, with_pages=True)
+        cur.execute(
+            "DELETE FROM document_stage_results WHERE document_id = %s", (document_id,)
+        )
+
+        if before["type"] != "unknown" and (kept_fields or kept_lines):
+            cur.execute(
+                """
+                INSERT INTO document_stage_results (document_id, run_number, stage, result)
+                VALUES (%s, %s, 'kept', %s)
+                """,
+                (
+                    document_id,
+                    run_number,
+                    Jsonb(
+                        {
+                            "type": before["type"],
+                            "fields": kept_fields,
+                            "lines": kept_lines,
+                        }
+                    ),
+                ),
+            )
+        else:
+            kept_fields, kept_lines = {}, None
+
+    return Restart(run_number, len(kept_fields), kept_lines is not None)
+
+
+def fetch_degraded_document_ids(conn: psycopg.Connection, user_id: int) -> list[int]:
+    """Документы пользователя «на проверке», распознанные в резервном режиме (резервный OCR
+    или резервный разбор): их можно отправить на повторное распознавание одним действием."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id FROM documents
+            WHERE user_id = %s AND source <> 'manual' AND file_format IS NOT NULL
+              AND status = 'needs_review'
+              AND (ocr_engine IN ('tesseract', 'mixed') OR parse_mode = 'rules')
+            ORDER BY id
+            """,
+            (user_id,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def reopen_failed(conn: psycopg.Connection, document_id: int) -> None:
+    """«Заполнить вручную»: документ в «ошибке обработки» становится «требует проверки» с
+    пустыми полями, причина ошибки снимается. Вызывается под lock_document."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'needs_review', last_error = NULL, processing_lease = NULL,
+                version = version + 1, updated_at = now()
+            WHERE id = %s
+            """,
+            (document_id,),
+        )
+
+
+def try_task_lock(conn: psycopg.Connection, key: int) -> bool:
+    """Блокировка периодической задачи до конца транзакции. False, если задачу сейчас
+    выполняет другой экземпляр worker: тогда её пропускают."""
+    row = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,)).fetchone()
+    return row is not None and bool(row[0])
+
+
+def reset_stale_processing(conn: psycopg.Connection, silent_minutes: int) -> list[int]:
+    """Документы в «распознаётся», от которых давно нет отметки активности (обработчик упал),
+    возвращаются в «загружен» (PRD §6.10). Возвращает их номера."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET status = 'uploaded', processing_lease = NULL, heartbeat_at = NULL,
+                queued_at = now(), version = version + 1, updated_at = now()
+            WHERE status = 'processing'
+            AND coalesce(heartbeat_at, processing_started_at, updated_at)
+                < now() - make_interval(mins => %s)
+            RETURNING id
+            """,
+            (silent_minutes,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def bump_stale_uploaded(conn: psycopg.Connection, waiting_minutes: int) -> list[int]:
+    """Документы «загружен», которые ждут в очереди дольше положенного (Redis потерял задание
+    или не был доступен при приёме). Время ожидания начинается заново, чтобы документ не
+    ставили в очередь каждую минуту. Возвращает их номера."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE documents
+            SET queued_at = now()
+            WHERE status = 'uploaded'
+            AND (queued_at IS NULL OR queued_at < now() - make_interval(mins => %s))
+            RETURNING id
+            """,
+            (waiting_minutes,),
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def delete_expired_refresh_tokens(conn: psycopg.Connection) -> int:
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM refresh_tokens WHERE expires_at < now()")
+        return cur.rowcount
+
+
+def fetch_existing_document_ids(
+    conn: psycopg.Connection, document_ids: list[int]
+) -> set[int]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM documents WHERE id = ANY(%s)", (document_ids,))
+        return {row[0] for row in cur.fetchall()}
+
+
+@dataclass(frozen=True)
+class DocumentFile:
+    """Что известно об исходном файле документа. У документов ручного ввода file_format пуст."""
+
+    source: str
+    file_name: str | None
+    file_format: str | None
+
+
+def fetch_document_file(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> DocumentFile | None:
+    """Исходный файл документа. None, если документа нет или он чужой."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            "SELECT source, file_name, file_format FROM documents "
+            "WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        )
+        row = cur.fetchone()
+
+    return None if row is None else DocumentFile(**row)
+
+
+def fetch_page_key(
+    conn: psycopg.Connection,
+    document_id: int,
+    user_id: int,
+    page_number: int,
+    variant: str,
+) -> str | None:
+    """Ключ изображения страницы в хранилище: original (как загружена) или processed (после
+    предобработки). None, если документа, страницы или такого варианта нет."""
+    column = {"original": "original_key", "processed": "processed_key"}[variant]
+
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT p.{column}
+            FROM document_pages p
+            JOIN documents d ON d.id = p.document_id
+            WHERE d.id = %s AND d.user_id = %s AND p.page_number = %s
+            """,
+            (document_id, user_id, page_number),
+        )
+        row = cur.fetchone()
+
+    return None if row is None else row[0]
+
+
+def fetch_ocr_text(
+    conn: psycopg.Connection, document_id: int, user_id: int
+) -> OcrTextOut | None:
+    """Распознанный текст страниц документа владельца. None, если документа нет."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT ocr_engine FROM documents WHERE id = %s AND user_id = %s",
+            (document_id, user_id),
+        )
+        document = cur.fetchone()
+        if document is None:
+            return None
+
+        cur.execute(
+            """
+            SELECT page_number, ocr_engine, ocr_text FROM document_pages
+            WHERE document_id = %s AND ocr_text IS NOT NULL ORDER BY page_number
+            """,
+            (document_id,),
+        )
+        pages = [
+            OcrPageOut(page_number=number, ocr_engine=engine, text=plain_text(text))
+            for number, engine, text in cur.fetchall()
+        ]
+
+    return OcrTextOut(ocr_engine=document[0], pages=pages)
 
 
 def delete_document(conn: psycopg.Connection, document_id: int, user_id: int) -> bool:
@@ -666,7 +1636,8 @@ def fetch_document_stats(
 
     Начало периода входит, конец нет. Считаются подтверждённые чеки, а с include_unverified
     ещё и те, что ждут проверки. Строки без суммы не считаются. Скидка на позицию уже учтена
-    в сумме строки, скидка на весь чек по категориям не раскладывается."""
+    в сумме строки, скидка на весь чек раскладывается по позициям, а чек без позиций идёт
+    в «Без категории» итогом (см. stats.py)."""
     statuses = [Status.VERIFIED.value]
     if include_unverified:
         statuses.append(Status.NEEDS_REVIEW.value)
@@ -674,24 +1645,23 @@ def fetch_document_stats(
     with conn.cursor(row_factory=dict_row) as cur:
         cur.execute(
             """
-            SELECT c.name AS category_name,
-                   sum(l.amount) AS total_expenses,
-                   count(l.id) AS items_count
-            FROM document_lines l
-            JOIN documents d ON l.document_id = d.id
+            SELECT d.id AS document_id, d.total,
+                   (d.fields #>> '{discount,value}')::numeric AS discount,
+                   l.amount, c.name AS category_name
+            FROM documents d
+            LEFT JOIN document_lines l
+                ON l.document_id = d.id AND l.amount IS NOT NULL
             LEFT JOIN categories c ON l.category_id = c.id
             WHERE d.user_id = %s
             AND d.type = 'receipt'
             AND d.status = ANY(%s)
-            AND l.amount IS NOT NULL
             AND (%s::timestamptz IS NULL OR d.issued_at >= %s)
             AND (%s::timestamptz IS NULL OR d.issued_at < %s)
-            GROUP BY c.name
-            ORDER BY sum(l.amount) DESC, c.name
+            ORDER BY d.id, l.position
             """,
             (user_id, statuses, period_start, period_start, period_end, period_end),
         )
 
         rows = cur.fetchall()
 
-    return [Stat(**row) for row in rows]
+    return aggregate_expenses(rows)

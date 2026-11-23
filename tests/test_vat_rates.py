@@ -58,10 +58,20 @@ def restore_vat_rates() -> Iterator[None]:
     with psycopg.connect(DATABASE_URL) as conn:
         saved = conn.execute(f"SELECT {columns} FROM vat_rates").fetchall()
     yield
+    # Не DELETE всей таблицы: на ставки ссылаются строки документов (внешний ключ), а они
+    # остаются до очистки перед следующим тестом.
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM vat_rates")
+        cur.execute(
+            "DELETE FROM vat_rates WHERE code <> ALL(%s)", ([r[0] for r in saved],)
+        )
         cur.executemany(
-            f"INSERT INTO vat_rates ({columns}) VALUES (%s, %s, %s, %s, %s)", saved
+            f"""
+            INSERT INTO vat_rates ({columns}) VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (code) DO UPDATE SET name = excluded.name,
+                percent = excluded.percent, valid_from = excluded.valid_from,
+                valid_to = excluded.valid_to
+            """,
+            saved,
         )
 
 
@@ -195,3 +205,56 @@ def test_active_vat_rates_on_a_date(on_date, expected):
     active = active_vat_rates(rates_from_prd(), on_date)
 
     assert {rate.code for rate in active} == expected
+
+
+def make_vat12_receipt(make_document) -> dict:
+    return make_document(
+        "receipt",
+        {"issued_at": "2025-12-15T12:00:00+05:00", "total": "1120"},
+        [
+            {
+                "name": "Товар",
+                "price": "1120",
+                "amount": "1120",
+                "vat_rate": "vat12",
+                "vat_amount": "120",
+            }
+        ],
+    )
+
+
+def vat_rate_date_check(document: dict) -> dict:
+    return next(c for c in document["checks"] if c["code"] == "VAT_RATE_DATE")
+
+
+def test_closing_a_rate_rechecks_documents_waiting_for_review(
+    client: TestClient, make_document
+):
+    document = make_vat12_receipt(make_document)
+    assert vat_rate_date_check(document)["result"] == "passed"
+
+    # Ставку закрыли раньше даты чека: у чека замечание, хотя сам он не менялся.
+    assert (
+        manage.main(["vat-rates", "close", "--code", "vat12", "--to", "2025-11-30"])
+        == 0
+    )
+
+    refreshed = client.get(f"/documents/{document['id']}").json()
+    assert vat_rate_date_check(refreshed)["result"] == "failed"
+    assert refreshed["warnings_count"] == 1
+    assert refreshed["version"] == document["version"]
+
+
+def test_changing_rates_does_not_touch_confirmed_documents(
+    client: TestClient, make_document, sql
+):
+    document = make_vat12_receipt(make_document)
+    sql("UPDATE documents SET status = 'verified' WHERE id = %s", (document["id"],))
+
+    assert (
+        manage.main(["vat-rates", "close", "--code", "vat12", "--to", "2025-11-30"])
+        == 0
+    )
+
+    refreshed = client.get(f"/documents/{document['id']}").json()
+    assert vat_rate_date_check(refreshed)["result"] == "passed"

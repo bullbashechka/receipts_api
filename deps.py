@@ -1,19 +1,42 @@
-"""Общие объекты приложения: пул соединений с БД, хэшер паролей, клиент LLM и
-зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
+"""Общие объекты приложения: пул соединений с БД, хранилище файлов, очередь, клиенты luna6 и
+LLM, хэшер паролей и зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
 
 import secrets
 from typing import Annotated
 
+import redis
 from argon2 import PasswordHasher
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import ExpiredSignatureError, InvalidTokenError
 from psycopg_pool import ConnectionPool
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
-from config import API_KEY, DATABASE_URL, OPENAI_SERVICE_TIMEOUT
+from cache import ParseCache
+from config import (
+    API_KEY,
+    DATABASE_URL,
+    LLM_MODEL,
+    LLM_TIMEOUT_SECONDS,
+    LUNA6_API_KEY,
+    LUNA6_API_URL,
+    LUNA6_MODEL,
+    LUNA6_TIMEOUT_SECONDS,
+    OPENAI_BASE_URL,
+    REDIS_URL,
+    S3_ACCESS_KEY,
+    S3_BUCKET,
+    S3_ENDPOINT_URL,
+    S3_SECRET_KEY,
+)
+from jobs import JobQueue
 from llm import LLMClient
 from logging_setup import bind_log_context
+from luna6 import Luna6Client
+from resilience import CircuitBreaker
 from security import TokenInfoError, decode_token
+from storage import Storage
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -27,7 +50,51 @@ DUMMY_PASSWORD_HASH = hasher.hash(secrets.token_urlsafe(32))
 
 pool = ConnectionPool(DATABASE_URL, open=False)
 
-llm_client = LLMClient(API_KEY, OPENAI_SERVICE_TIMEOUT)
+# Очередь распознавания. Таймауты короткие: недоступный Redis не должен подвешивать загрузку
+# файла, а постановка в очередь при сбое просто возвращает False (PRD §6.1). Оборванное
+# соединение из пула (Redis перезапустили, сеть моргнула) переустанавливается один раз
+# сразу, без пауз.
+job_queue = JobQueue(
+    redis.Redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=2,
+        socket_timeout=5,
+        retry=Retry(NoBackoff(), 1),
+        retry_on_error=[redis.ConnectionError],
+    )
+)
+
+# Автомат защиты luna6: состояние общее для всех процессов через тот же Redis (PRD §7.4).
+luna6_breaker = CircuitBreaker("luna6", client=job_queue.client)
+
+luna6_client = Luna6Client(
+    api_url=LUNA6_API_URL,
+    api_key=LUNA6_API_KEY,
+    model=LUNA6_MODEL,
+    timeout=LUNA6_TIMEOUT_SECONDS,
+    breaker=luna6_breaker,
+)
+
+# Разбор полей: OpenAI Chat Completions со своим автоматом защиты и кэшем на 24 часа.
+llm_breaker = CircuitBreaker("llm", client=job_queue.client)
+
+llm_client = LLMClient(
+    api_key=API_KEY,
+    base_url=OPENAI_BASE_URL,
+    model=LLM_MODEL,
+    timeout=LLM_TIMEOUT_SECONDS,
+    breaker=llm_breaker,
+)
+
+parse_cache = ParseCache(job_queue.client)
+
+storage = Storage(
+    endpoint_url=S3_ENDPOINT_URL,
+    access_key=S3_ACCESS_KEY,
+    secret_key=S3_SECRET_KEY,
+    bucket=S3_BUCKET,
+)
 
 
 def get_current_user_id(

@@ -251,6 +251,32 @@ def test_register_same_mail(client: TestClient, payload):
         pytest.param("DELETE", "/documents/1", None, id="delete_document"),
         pytest.param("PATCH", "/documents/1", {"version": 1}, id="patch_document"),
         pytest.param("POST", "/documents/1/unconfirm", None, id="unconfirm_document"),
+        pytest.param(
+            "POST", "/documents/1/confirm", {"version": 1}, id="confirm_document"
+        ),
+        pytest.param("POST", "/documents/upload", None, id="upload_documents"),
+        pytest.param(
+            "POST",
+            "/documents/1/type",
+            {"version": 1, "type": "receipt"},
+            id="choose_document_type",
+        ),
+        pytest.param(
+            "POST", "/documents/1/reprocess", {"version": 1}, id="reprocess_document"
+        ),
+        pytest.param(
+            "POST", "/documents/1/manual", {"version": 1}, id="fill_document_manually"
+        ),
+        pytest.param(
+            "POST", "/documents/reprocess-degraded", None, id="reprocess_degraded"
+        ),
+        pytest.param("GET", "/documents/1/ocr-text", None, id="get_ocr_text"),
+        pytest.param("GET", "/documents/1/file", None, id="download_file"),
+        pytest.param(
+            "GET", "/documents/1/pages/1/image", None, id="download_page_image"
+        ),
+        pytest.param("GET", "/documents/1/export.xlsx", None, id="export_document"),
+        pytest.param("GET", "/exports/registry.xlsx", None, id="export_registry"),
     ],
 )
 def test_no_token(client: TestClient, method, path, body):

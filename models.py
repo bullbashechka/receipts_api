@@ -3,7 +3,6 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import (
-    AwareDatetime,
     BaseModel,
     ConfigDict,
     EmailStr,
@@ -78,43 +77,51 @@ class CategoryIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
 
-class ItemIn(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+class _DocumentIn(BaseModel):
+    """Общее для ввода документа: подтверждение сразу при создании (PRD §6.13)."""
 
-    name: str = Field(min_length=1, max_length=200)
-    price: Decimal = Field(gt=0)
-    category_id: int | None = Field(default=None, gt=0)
-
-
-class ReceiptIn(BaseModel):
-    """Результат разбора текста чека. Нужен llm.py и cache.py до этапа 4."""
-
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-
-    shop: str | None = Field(default=None, max_length=200)
-    total: Decimal | None = Field(default=None, ge=0)
-    purchased_at: AwareDatetime | None = None
-    items: list[ItemIn] = Field(min_length=1)
-
-
-# ItemIn и ReceiptIn остаются только ради llm.py и cache.py: их заменит этап 4.
-# Документы вводятся и читаются через модели ниже.
-
-
-class ReceiptDocumentIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    confirm: bool = False
+    acknowledged_warnings: list[str] = Field(default_factory=list, max_length=50)
+
+
+class ReceiptDocumentIn(_DocumentIn):
     type: Literal["receipt"]
     fields: ReceiptFields = Field(default_factory=ReceiptFields)
     lines: list[ReceiptLine] = Field(default_factory=list, max_length=500)
 
 
-class Z2DocumentIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
+class Z2DocumentIn(_DocumentIn):
     type: Literal["z2"]
     fields: Z2Fields = Field(default_factory=Z2Fields)
     lines: list[Z2Line] = Field(default_factory=list, max_length=500)
+
+
+class ActionIn(BaseModel):
+    """Тело действий над документом без параметров: «Распознать заново», «Заполнить
+    вручную». version защищает от действия по устаревшей карточке."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+
+
+class TypeIn(ActionIn):
+    """Тело POST /documents/{id}/type. «Не удалось определить» выбрать нельзя: тип нужен,
+    чтобы появились поля."""
+
+    type: Literal["receipt", "z2"]
+
+
+class ConfirmIn(BaseModel):
+    """Тело POST /documents/{id}/confirm. acknowledged_warnings это коды замечаний, которые
+    пользователь видел в диалоге и принял (отклонение от PRD §6.12, где был флаг)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    acknowledged_warnings: list[str] = Field(default_factory=list, max_length=50)
 
 
 DocumentIn = Annotated[ReceiptDocumentIn | Z2DocumentIn, Field(discriminator="type")]
@@ -137,6 +144,7 @@ class CheckOut(BaseModel):
     result: str
     message: str | None
     fields: list[str]
+    details: Any = None
 
 
 class PageOut(BaseModel):
@@ -145,9 +153,52 @@ class PageOut(BaseModel):
     warnings: list[str]
 
 
+class OcrPageOut(BaseModel):
+    page_number: int
+    ocr_engine: str | None
+    text: str
+
+
+class OcrTextOut(BaseModel):
+    """Распознанный текст документа по страницам (PRD §6.5)."""
+
+    ocr_engine: str | None
+    pages: list[OcrPageOut]
+
+
+class RegistryOut(BaseModel):
+    """Колонки реестра одинаковые для чека и З-2 (PRD §6.15): номер, дата, контрагент (у
+    чека продавец, у З-2 организация), БИН/ИИН и суммы."""
+
+    doc_number: str | None
+    doc_date: date | None
+    counterparty_name: str | None
+    counterparty_bin: str | None
+    total: Decimal | None
+    vat_total: Decimal | None
+
+
+class ReprocessDegradedOut(BaseModel):
+    """Сколько документов из резервного режима отправлено на повторное распознавание."""
+
+    count: int
+    document_ids: list[int]
+
+
+class QrOut(BaseModel):
+    """QR-код чека (PRD §6.8): что с ним вышло и что в нём записано. `data` значения из QR,
+    `replaced` то, что было прочитано с фото вместо них (показывается рядом с полем)."""
+
+    status: str
+    data: dict[str, Any]
+    replaced: dict[str, Any]
+
+
 class DocumentOut(BaseModel):
     id: int
     type: str
+    # Кто выбрал тип: system определила система, user выбрал человек (PRD §6.6).
+    type_source: str
     status: Status
     source: str
     version: int
@@ -155,6 +206,19 @@ class DocumentOut(BaseModel):
     updated_at: datetime
     confirmed_at: datetime | None
     warnings_count: int
+    # Исходный файл: у документов ручного ввода его нет, и поля пустые.
+    file_name: str | None
+    file_format: str | None
+    page_count: int | None
+    run_number: int
+    # Причина статуса «ошибка обработки», на русском; в остальных статусах пусто.
+    failure_reason: str | None
+    # Чем документ распознан: luna6, tesseract или mixed; llm или rules (PRD §6.5, §6.7).
+    ocr_engine: str | None = None
+    parse_mode: str | None = None
+    # Что распознавание узнало о документе (данные QR, признаки); наружу идёт частями.
+    recognition: dict[str, Any] | None = Field(default=None, exclude=True)
+    registry: RegistryOut
     fields: dict[str, FieldValueOut]
     lines: list[LineOut]
     checks: list[CheckOut] = Field(default_factory=list)
@@ -164,6 +228,24 @@ class DocumentOut(BaseModel):
     @property
     def status_name(self) -> str:
         return STATUS_NAMES[self.status]
+
+    @computed_field
+    @property
+    def fallback_ocr(self) -> bool:
+        """Документ прочитан резервным OCR («Резервный OCR»)."""
+        return self.ocr_engine in ("tesseract", "mixed")
+
+    @computed_field
+    @property
+    def fallback_parse(self) -> bool:
+        """Поля извлечены правилами, а не моделью («Резервный разбор»)."""
+        return self.parse_mode == "rules"
+
+    @computed_field
+    @property
+    def qr(self) -> QrOut | None:
+        meta = (self.recognition or {}).get("qr")
+        return None if meta is None else QrOut(**meta)
 
     def snapshot(self) -> dict[str, Any]:
         """Документ целиком и только с заполненными полями: для журнала при удалении, чтобы
@@ -192,6 +274,21 @@ class DocumentOut(BaseModel):
 class DocumentListOut(BaseModel):
     items: list[DocumentOut]
     total_count: int
+    # Сколько документов попало бы в Excel с теми же фильтрами, кроме статуса: только
+    # проверенные (PRD §6.16). Для подписи кнопки «Реестр в Excel».
+    verified_count: int
+
+
+class UploadResultOut(BaseModel):
+    """Итог по одному файлу веб-загрузки (PRD §6.1)."""
+
+    filename: str
+    result: Literal["created", "duplicate", "rejected"]
+    document_id: int | None
+    # Статус существующего документа у дубликата: у документа в «ошибке обработки» интерфейс
+    # подсказывает «Распознать заново».
+    document_status: str | None
+    error: str | None
 
 
 class AuditEntryOut(BaseModel):
@@ -221,6 +318,10 @@ class DocumentState(BaseModel):
     """Документ под блокировкой: то, что нужно знать до правки."""
 
     type: str
+    type_source: str
+    source: str
+    file_format: str | None
     status: Status
     version: int
     fields: dict[str, Any]
+    recognition: dict[str, Any] | None = None

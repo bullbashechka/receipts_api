@@ -55,6 +55,10 @@ QUIET_LOGGERS = (
     "httpcore2",
     "sqlalchemy.engine",
     "sqlalchemy.pool",
+    "boto3",
+    "botocore",
+    "s3transfer",
+    "urllib3",
 )
 
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
