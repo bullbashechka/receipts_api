@@ -1,3 +1,136 @@
-// Точка входа веб-интерфейса (задача 5.1). Экраны подключаются на следующих шагах.
+// Точка входа веб-интерфейса: описание полей, сессия, маршрутизация экранов (задача 5.1).
+//
+// Контракт экрана: mount({ container, route, shell }) рисует каркас сразу, данные догружает сам
+// и перед записью в страницу проверяет, что экран ещё открыт. Возвращает функцию очистки
+// (остановить опросы, освободить blob:-адреса) или ничего.
+
+import { setReauthHandler } from "./api.js";
+import { showReloginDialog } from "./components/relogin.js";
+import { createShell } from "./components/shell.js";
+import { h, replaceContent } from "./dom.js";
+import { loadMeta } from "./meta.js";
+import { matchRoute, navigate, onRouteChange, rememberReturnTo, takeReturnTo } from "./router.js";
+import * as loginScreen from "./screens/login.js";
+import { placeholder } from "./screens/placeholder.js";
+import * as registerScreen from "./screens/register.js";
+import { logout, onSessionEnd, session, startSession } from "./session.js";
+
+const SCREENS = {
+  login: loginScreen,
+  register: registerScreen,
+  upload: placeholder("Загрузка документов", "Фото и сканы кассовых чеков и накладных З-2"),
+  manual: placeholder("Ввод вручную"),
+  registry: placeholder("Реестр документов"),
+  document: placeholder((route) => `Документ № ${route.params.id}`),
+  stats: placeholder("Расходы"),
+};
+
+const TITLES = {
+  login: "Вход",
+  register: "Регистрация",
+  upload: "Загрузка",
+  manual: "Ввод вручную",
+  registry: "Реестр",
+  document: "Документ",
+  stats: "Расходы",
+};
+
 const root = document.getElementById("root");
-root.textContent = "Чеки и накладные";
+let shell = null;
+let cleanup = null;
+let renderCount = 0;
+
+async function render() {
+  const current = ++renderCount;
+  if (location.hash === "" || location.hash === "#") {
+    navigate("#/documents", { replace: true });
+    return;
+  }
+  const route = matchRoute();
+
+  if (route === null) {
+    navigate("#/documents", { replace: true });
+    return;
+  }
+  if (!route.public && session.user === null) {
+    // Ссылка без входа (например, из бота): после входа вернёмся на неё.
+    rememberReturnTo(location.hash);
+    navigate("#/login", { replace: true });
+    return;
+  }
+  if (route.public && session.user !== null) {
+    navigate("#/documents", { replace: true });
+    return;
+  }
+
+  cleanup?.();
+  cleanup = null;
+  document.title = `${TITLES[route.name]} · Чеки и накладные`;
+
+  let container = root;
+  if (route.public) {
+    shell?.destroy();
+    shell = null;
+    replaceContent(root);
+  } else {
+    if (shell === null) {
+      shell = createShell({
+        user: session.user,
+        onLogout: async () => {
+          await logout();
+          // Выход намеренный: следующий вход не должен вернуть на этот адрес.
+          takeReturnTo();
+        },
+      });
+      replaceContent(root, shell.element);
+    }
+    shell.setActive(route.name);
+    container = shell.main;
+  }
+
+  const result = await SCREENS[route.name].mount({ container, route, shell });
+  const stale = current !== renderCount;
+  if (typeof result === "function") {
+    if (stale) result();
+    else cleanup = result;
+  }
+}
+
+function showFailure(error) {
+  replaceContent(
+    root,
+    h(
+      "div",
+      { class: "ui-auth" },
+      h(
+        "div",
+        { class: "ui-auth-card ui-card ui-auth-failure" },
+        h(
+          "div",
+          { class: "ui-auth-form" },
+          h("h1", { class: "ui-auth-heading" }, "Сервер недоступен"),
+          h("div", { class: "ui-muted" }, error?.message ?? "Не удалось загрузить приложение"),
+          h("button", { class: "ui-btn ui-btn-primary", type: "button", onclick: () => location.reload() }, "Повторить"),
+        ),
+      ),
+    ),
+  );
+}
+
+async function main() {
+  try {
+    await loadMeta();
+    await startSession();
+  } catch (error) {
+    showFailure(error);
+    return;
+  }
+
+  setReauthHandler(showReloginDialog);
+  // Вход потерян (выход здесь или в другой вкладке): экран входа.
+  onSessionEnd(() => render());
+  onRouteChange(render);
+  await render();
+}
+
+main();

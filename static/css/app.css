@@ -392,3 +392,28 @@ button, input, select, textarea { font: inherit; color: inherit; }
   .ui-grid-3 { grid-template-columns: minmax(0, 1fr); }
   .ui-hero, .ui-page { padding-left: var(--space-4); padding-right: var(--space-4); }
 }
+
+/* ---------- Приложение: дополнения к дизайн-системе ---------- */
+[hidden] { display: none !important; }
+.ui-center { text-align: center; }
+
+/* Поиск в верхней строке: поле внутри подписи, кольцо фокуса на всей подписи */
+.ui-search span:first-of-type { flex: none; color: inherit; }
+.ui-search input { flex: 1; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--ink); outline: none; }
+.ui-search input::placeholder { color: var(--muted); }
+.ui-search:focus-within { box-shadow: inset 0 0 0 2px var(--focus); }
+.ui-show-rail { display: none; }
+.ui-app.is-rail .ui-show-rail { display: grid; place-items: center; }
+.ui-nav-item[aria-disabled="true"] { color: var(--muted); cursor: default; }
+.ui-nav-item[aria-disabled="true"]:hover { background: transparent; color: var(--muted); }
+.ui-crumbs .ui-i { color: var(--subtle); }
+
+/* Окно на <dialog> */
+dialog.ui-modal { border: 0; padding: 0; background: transparent; max-width: calc(100vw - 32px); overflow: visible; }
+dialog.ui-modal::backdrop { background: rgba(12, 12, 11, .36); }
+
+/* Вход и регистрация */
+.ui-auth-eyebrow { color: var(--on-ink-muted); }
+.ui-auth-title { margin-top: 4px; font-size: 18px; line-height: 24px; font-weight: 600; }
+.ui-auth-heading { margin: 0; font-size: 22px; line-height: 28px; font-weight: 600; }
+.ui-auth-failure { margin-top: var(--space-12); }
