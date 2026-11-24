@@ -13,6 +13,7 @@ from pydantic import (
 
 from documents import (
     STATUS_NAMES,
+    InputKind,
     ReceiptFields,
     ReceiptLine,
     Status,
@@ -325,3 +326,36 @@ class DocumentState(BaseModel):
     version: int
     fields: dict[str, Any]
     recognition: dict[str, Any] | None = None
+
+
+class MetaOptionOut(BaseModel):
+    value: str
+    label: str
+
+
+class MetaFieldOut(BaseModel):
+    """Поле документа для интерфейса: подпись, вид ввода, обязательность."""
+
+    code: str
+    label: str
+    kind: InputKind
+    required: bool
+    # Группа показа: только у полей шапки.
+    group: str | None = None
+    # Варианты перечисления: только у kind = enum.
+    options: list[MetaOptionOut] | None = None
+
+
+class MetaDocumentTypeOut(BaseModel):
+    name: str
+    header: list[MetaFieldOut]
+    line: list[MetaFieldOut]
+
+
+class MetaOut(BaseModel):
+    timezone: str
+    confidence_threshold: float
+    max_file_bytes: int
+    statuses: dict[str, str]
+    sources: dict[str, str]
+    document_types: dict[str, MetaDocumentTypeOut]

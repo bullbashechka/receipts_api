@@ -301,6 +301,144 @@ LINE_LABELS: dict[str, dict[str, str]] = {
 }
 
 
+# Как показывать поля в интерфейсе (GET /meta, PRD §6.11). Группы идут в порядке показа, поля
+# в группе тоже. Вид ввода: text, long_text, money, quantity, integer, date, datetime, bin,
+# enum (варианты отдаёт /meta), bool, category и vat_rate (справочники из /categories и
+# /vat-rates). Список полей и обязательность берутся из схем и REQUIRED_*, здесь только подача.
+InputKind = Literal[
+    "text",
+    "long_text",
+    "money",
+    "quantity",
+    "integer",
+    "date",
+    "datetime",
+    "bin",
+    "enum",
+    "bool",
+    "category",
+    "vat_rate",
+]
+
+HEADER_GROUPS: dict[str, dict[str, tuple[str, ...]]] = {
+    "receipt": {
+        "Чек": (
+            "seller_name",
+            "seller_bin",
+            "rnm",
+            "znm",
+            "fiscal_sign",
+            "receipt_number",
+            "issued_at",
+            "total",
+            "vat_total",
+            "discount",
+            "payment_method",
+        ),
+    },
+    "z2": {
+        "Накладная": (
+            "org_name",
+            "org_bin",
+            "doc_number",
+            "doc_date",
+            "prices_include_vat",
+        ),
+        "Участники": (
+            "sender_name",
+            "recipient_name",
+            "responsible_person",
+            "transport_org",
+            "ttn_number",
+            "ttn_date",
+        ),
+        "Итого": (
+            "total_qty_to_release",
+            "total_qty_released",
+            "total_amount_with_vat",
+            "total_vat",
+        ),
+        "Прописью": ("qty_in_words", "amount_in_words"),
+        "Подписи": (
+            "release_permitted_position",
+            "release_permitted_name",
+            "chief_accountant_name",
+            "released_by_name",
+            "received_by_name",
+        ),
+        "Доверенность": ("poa_number", "poa_date", "poa_issued_to"),
+    },
+}
+
+HEADER_INPUT_KINDS: dict[str, dict[str, InputKind]] = {
+    "receipt": {
+        "seller_name": "text",
+        "seller_bin": "bin",
+        "rnm": "text",
+        "znm": "text",
+        "fiscal_sign": "text",
+        "receipt_number": "text",
+        "issued_at": "datetime",
+        "total": "money",
+        "vat_total": "money",
+        "discount": "money",
+        "payment_method": "enum",
+    },
+    "z2": {
+        "org_name": "text",
+        "org_bin": "bin",
+        "doc_number": "text",
+        "doc_date": "date",
+        "prices_include_vat": "bool",
+        "sender_name": "text",
+        "recipient_name": "text",
+        "responsible_person": "text",
+        "transport_org": "text",
+        "ttn_number": "text",
+        "ttn_date": "date",
+        "total_qty_to_release": "quantity",
+        "total_qty_released": "quantity",
+        "total_amount_with_vat": "money",
+        "total_vat": "money",
+        "qty_in_words": "long_text",
+        "amount_in_words": "long_text",
+        "release_permitted_position": "text",
+        "release_permitted_name": "text",
+        "chief_accountant_name": "text",
+        "released_by_name": "text",
+        "received_by_name": "text",
+        "poa_number": "text",
+        "poa_date": "date",
+        "poa_issued_to": "text",
+    },
+}
+
+LINE_INPUT_KINDS: dict[str, dict[str, InputKind]] = {
+    "receipt": {
+        "name": "text",
+        "quantity": "quantity",
+        "price": "money",
+        "amount": "money",
+        "discount": "money",
+        "vat_rate": "vat_rate",
+        "vat_amount": "money",
+        "category_id": "category",
+    },
+    "z2": {
+        "line_no": "integer",
+        "name": "text",
+        "nomenclature_number": "text",
+        "unit": "text",
+        "qty_to_release": "quantity",
+        "qty_released": "quantity",
+        "price": "money",
+        "amount_with_vat": "money",
+        "vat_amount": "money",
+        "vat_rate": "vat_rate",
+    },
+}
+
+
 class _HasPeriod(Protocol):
     @property
     def valid_from(self) -> date | None: ...
