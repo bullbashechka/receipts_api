@@ -146,3 +146,13 @@ export function plural(count, one, few, many) {
   if (rest10 >= 2 && rest10 <= 4) return few;
   return many;
 }
+
+/** Время поступления в реестре: «24.11 10:42» в этом году, «24.11.2025» в прошлых. */
+export function formatArrival(value, timeZone) {
+  if (!value) return "";
+  const instant = toInstant(value);
+  if (instant === null) return String(value);
+  const p = partsIn(timeZone, instant);
+  const thisYear = partsIn(timeZone, new Date()).year;
+  return p.year === thisYear ? `${p.day}.${p.month} ${p.hour}:${p.minute}` : `${p.day}.${p.month}.${p.year}`;
+}

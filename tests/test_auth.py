@@ -270,6 +270,7 @@ def test_register_same_mail(client: TestClient, payload):
         pytest.param(
             "POST", "/documents/reprocess-degraded", None, id="reprocess_degraded"
         ),
+        pytest.param("GET", "/documents/summary", None, id="documents_summary"),
         pytest.param("GET", "/documents/1/ocr-text", None, id="get_ocr_text"),
         pytest.param("GET", "/documents/1/file", None, id="download_file"),
         pytest.param(

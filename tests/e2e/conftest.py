@@ -185,11 +185,14 @@ def page(new_context) -> Page:
 
 
 @pytest.fixture
-def browser_user(create_user_and_return_login) -> dict[str, str]:
-    """Пользователь для браузера: почта, пароль и пара токенов после входа."""
-    email, password = "browser@mail.com", "password-browser"
-    tokens = create_user_and_return_login(email=email, password=password)
-    return {"email": email, "password": password, **tokens}
+def browser_user(client) -> dict[str, str]:
+    """Пользователь браузера: тот же, что у клиента тестов (example@mail.com). Документы,
+    созданные фикстурами make_document, insert_document и upload_document, сразу видны ему
+    в интерфейсе. Возвращает почту, пароль и пару токенов после входа."""
+    email, password = "example@mail.com", "password-example"
+    response = client.post("/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200
+    return {"email": email, "password": password, **response.json()}
 
 
 @pytest.fixture

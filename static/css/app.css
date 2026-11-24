@@ -425,3 +425,34 @@ dialog.ui-modal::backdrop { background: rgba(12, 12, 11, .36); }
 .ui-drop-button { margin-top: var(--space-2); }
 .ui-action[aria-disabled="true"] { color: var(--muted); cursor: default; }
 .ui-action[aria-disabled="true"]:hover { border-color: var(--line); }
+
+/* Реестр */
+button.ui-stat { font: inherit; color: inherit; background: var(--surface); }
+.ui-hero .ui-btn-on-ink:disabled { opacity: .4; }
+.ui-hero-actions { display: flex; gap: var(--space-2); }
+.ui-th-sort { padding: 0; border: 0; background: none; font: inherit; letter-spacing: inherit; text-transform: inherit; color: inherit; cursor: pointer; }
+.ui-th-sort:hover { color: var(--ink); }
+.ui-table .ui-doc a { color: inherit; text-decoration: none; }
+.ui-table .ui-doc a:hover { text-decoration: underline; text-underline-offset: 3px; }
+.ui-table tbody tr { cursor: pointer; }
+.ui-marks { display: inline-flex; gap: var(--space-1); }
+.ui-chips { display: contents; }
+.ui-chipset { display: inline-flex; }
+.ui-chipset .ui-chip-clear { width: 28px; height: 28px; display: inline-grid; place-items: center; padding: 0; border: 1px solid var(--ink); border-left: 0; border-radius: 0 var(--radius-pill) var(--radius-pill) 0; background: var(--ink); color: var(--on-ink); cursor: pointer; }
+.ui-chipset .ui-chip-clear:not([hidden]) { margin-left: -1px; }
+.ui-chipset .ui-chip[aria-pressed="true"]:not(:last-child) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.ui-chip-v { margin-left: 2px; }
+.ui-selection { display: inline-flex; align-items: center; gap: var(--space-2); }
+.ui-empty { display: grid; justify-items: center; gap: var(--space-3); padding: var(--space-12) var(--space-6); text-align: center; }
+.ui-empty-title { font-size: 16px; line-height: 22px; font-weight: 600; }
+.ui-popover { position: fixed; z-index: 40; min-width: 220px; max-width: 320px; padding: var(--space-2); background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); box-shadow: var(--shadow-pop); }
+.ui-menu { display: grid; gap: 2px; }
+.ui-menu-item { display: flex; align-items: center; gap: var(--space-2); padding: 7px var(--space-3); border-radius: var(--radius-sm); cursor: pointer; }
+.ui-menu-item:hover { background: var(--hover); }
+.ui-menu-item input { margin: 0; accent-color: var(--ink); }
+.ui-popover-form { display: grid; gap: var(--space-2); padding: var(--space-2); }
+.ui-popover-form label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+.ui-toasts { position: fixed; left: var(--space-6); bottom: var(--space-6); z-index: 60; display: grid; gap: var(--space-2); justify-items: start; }
+.ui-btn-alert { background: var(--fail-ink); border-color: var(--fail-ink); }
+.ui-btn-alert:hover { background: var(--fail-ink); }
+.ui-toolbar .ui-searchbox { width: 250px; }

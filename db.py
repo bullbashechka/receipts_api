@@ -40,6 +40,7 @@ from models import (
     PageOut,
     RegistryOut,
     Stat,
+    SummaryOut,
     UserLoginOut,
     UserOut,
     VatRateOut,
@@ -546,6 +547,8 @@ class RegistryFilter:
     q: str | None = None
     has_warnings: bool | None = None
     ids: Sequence[int] | None = None
+    # Только документы с номером больше этого: плашка «Новых документов» в реестре.
+    newer_than: int | None = None
 
 
 _BIN = re.compile(r"\d{12}")
@@ -614,6 +617,9 @@ def _registry_where(
     if filters.ids is not None:
         clauses.append("d.id = ANY(%s)")
         params.append(list(filters.ids))
+    if filters.newer_than is not None:
+        clauses.append("d.id > %s")
+        params.append(filters.newer_than)
 
     return " AND ".join(clauses), params
 
@@ -1382,21 +1388,83 @@ def restart_recognition(conn: psycopg.Connection, document_id: int) -> Restart:
     return Restart(run_number, len(kept_fields), kept_lines is not None)
 
 
+# Документ «на проверке», распознанный в резервном режиме (резервный OCR или резервный разбор):
+# его можно отправить на повторное распознавание одним действием. Одно условие для списка
+# документов и для счётчика в сводке, чтобы они не разошлись.
+_DEGRADED = (
+    "source <> 'manual' AND file_format IS NOT NULL AND status = 'needs_review' "
+    "AND (ocr_engine IN ('tesseract', 'mixed') OR parse_mode = 'rules')"
+)
+
+
 def fetch_degraded_document_ids(conn: psycopg.Connection, user_id: int) -> list[int]:
-    """Документы пользователя «на проверке», распознанные в резервном режиме (резервный OCR
-    или резервный разбор): их можно отправить на повторное распознавание одним действием."""
+    """Документы пользователя «на проверке», распознанные в резервном режиме."""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id FROM documents
-            WHERE user_id = %s AND source <> 'manual' AND file_format IS NOT NULL
-              AND status = 'needs_review'
-              AND (ocr_engine IN ('tesseract', 'mixed') OR parse_mode = 'rules')
-            ORDER BY id
-            """,
+            f"SELECT id FROM documents WHERE user_id = %s AND {_DEGRADED} ORDER BY id",
             (user_id,),
         )
         return [row[0] for row in cur.fetchall()]
+
+
+def fetch_summary(
+    conn: psycopg.Connection,
+    user_id: int,
+    month_start: datetime,
+    month_end: datetime,
+) -> SummaryOut:
+    """Сводка реестра одним проходом по документам пользователя. Месяц это
+    [month_start, month_end) по времени подтверждения."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            f"""
+            SELECT
+                count(*) AS total,
+                COALESCE(max(id), 0) AS latest_id,
+                count(*) FILTER (WHERE status = 'uploaded') AS uploaded,
+                count(*) FILTER (WHERE status = 'processing') AS processing,
+                count(*) FILTER (WHERE status = 'needs_review') AS needs_review,
+                count(*) FILTER (WHERE status = 'verified') AS verified,
+                count(*) FILTER (WHERE status = 'failed') AS failed,
+                count(*) FILTER (
+                    WHERE status = 'needs_review' AND warnings_count > 0
+                ) AS needs_review_with_warnings,
+                count(*) FILTER (
+                    WHERE status = 'verified' AND confirmed_at >= %s AND confirmed_at < %s
+                ) AS verified_month_count,
+                COALESCE(sum(total) FILTER (
+                    WHERE status = 'verified' AND confirmed_at >= %s AND confirmed_at < %s
+                ), 0) AS verified_month_total,
+                count(*) FILTER (WHERE {_DEGRADED}) AS degraded_count
+            FROM documents
+            WHERE user_id = %s
+            """,
+            (month_start, month_end, month_start, month_end, user_id),
+        )
+        row = cur.fetchone()
+
+    if row is None:
+        raise RuntimeError("count не вернул строку")
+
+    return SummaryOut(
+        total=row["total"],
+        latest_id=row["latest_id"],
+        by_status={
+            status: row[status]
+            for status in (
+                "uploaded",
+                "processing",
+                "needs_review",
+                "verified",
+                "failed",
+            )
+        },
+        needs_review_with_warnings=row["needs_review_with_warnings"],
+        verified_month=month_start.strftime("%Y-%m"),
+        verified_month_count=row["verified_month_count"],
+        verified_month_total=row["verified_month_total"],
+        degraded_count=row["degraded_count"],
+    )
 
 
 def reopen_failed(conn: psycopg.Connection, document_id: int) -> None:

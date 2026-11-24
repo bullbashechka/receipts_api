@@ -6,7 +6,7 @@
 
 import logging
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 import psycopg
@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime
 
+from config import APP_TZ
 from db import (
     RegistryFilter,
     apply_patch,
@@ -26,6 +27,7 @@ from db import (
     fetch_document_stats,
     fetch_documents,
     fetch_line_states,
+    fetch_summary,
     lock_document,
     reopen_failed,
     restart_recognition,
@@ -60,6 +62,7 @@ from models import (
     DocumentState,
     ReprocessDegradedOut,
     Stat,
+    SummaryOut,
     TypeIn,
 )
 from review import (
@@ -227,11 +230,15 @@ def list_documents(
     ] = "-uploaded_at",
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    newer_than: Annotated[int | None, Query(ge=0, le=2**62)] = None,
 ) -> DocumentListOut:
     """Реестр документов (PRD §6.15). Параметры status и ids принимают несколько значений:
-    ?status=needs_review&status=verified, ?ids=3,5,8."""
+    ?status=needs_review&status=verified, ?ids=3,5,8. newer_than=<id> оставляет только
+    документы с большим номером: по нему интерфейс считает новые поступления."""
     if statuses:
         filters = replace(filters, statuses=[status.value for status in statuses])
+    if newer_than is not None:
+        filters = replace(filters, newer_than=newer_than)
 
     with pool.connection() as conn:
         return fetch_documents(
@@ -241,6 +248,24 @@ def list_documents(
             sort=sort,
             limit=limit,
             offset=offset,
+        )
+
+
+@router.get("/documents/summary")
+def get_documents_summary(
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> SummaryOut:
+    """Сводка реестра для плиток и счётчиков: документы по статусам, проверенные в текущем
+    месяце по часам системы, число прочитанных в резервном режиме. Объявлена раньше
+    /documents/{document_id}, иначе «summary» был бы принят за номер документа."""
+    now = datetime.now(APP_TZ)
+    month_start = datetime(now.year, now.month, 1, tzinfo=APP_TZ)
+    month_end = datetime(
+        now.year + (now.month == 12), now.month % 12 + 1, 1, tzinfo=APP_TZ
+    )
+    with pool.connection() as conn:
+        return fetch_summary(
+            conn=conn, user_id=user_id, month_start=month_start, month_end=month_end
         )
 
 

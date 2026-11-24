@@ -13,15 +13,18 @@ import { matchRoute, navigate, onRouteChange, rememberReturnTo, takeReturnTo } f
 import * as loginScreen from "./screens/login.js";
 import { placeholder } from "./screens/placeholder.js";
 import * as registerScreen from "./screens/register.js";
+import * as registryScreen from "./screens/registry.js";
 import * as uploadScreen from "./screens/upload.js";
 import { logout, onSessionEnd, session, startSession } from "./session.js";
+import { startPolling } from "./poll.js";
+import { onSummary, refreshSummary } from "./summary.js";
 
 const SCREENS = {
   login: loginScreen,
   register: registerScreen,
   upload: uploadScreen,
   manual: placeholder("Ввод вручную"),
-  registry: placeholder("Реестр документов"),
+  registry: registryScreen,
   document: placeholder((route) => `Документ № ${route.params.id}`),
   stats: placeholder("Расходы"),
 };
@@ -87,6 +90,7 @@ async function render() {
     }
     shell.setActive(route.name);
     container = shell.main;
+    refreshSummary().catch(() => {});
   }
 
   const result = await SCREENS[route.name].mount({ container, route, shell });
@@ -128,6 +132,11 @@ async function main() {
   }
 
   setReauthHandler(showReloginDialog);
+  // Число документов, ждущих проверки, рядом с пунктом «Реестр»: обновляется на любом экране.
+  onSummary((summary) => shell?.setRegistryCount(summary.by_status.needs_review));
+  startPolling(async () => {
+    if (session.user !== null) await refreshSummary();
+  }, 15000);
   // Вход потерян (выход здесь или в другой вкладке): экран входа.
   onSessionEnd(() => render());
   onRouteChange(render);

@@ -359,3 +359,21 @@ class MetaOut(BaseModel):
     statuses: dict[str, str]
     sources: dict[str, str]
     document_types: dict[str, MetaDocumentTypeOut]
+
+
+class SummaryOut(BaseModel):
+    """Сводка реестра для плиток и счётчиков (PRD §6.15). Не зависит от фильтров реестра."""
+
+    total: int
+    # Номер самого свежего документа пользователя (0, если документов нет), без фильтров.
+    latest_id: int
+    by_status: dict[str, int]
+    # Из «требует проверки»: сколько с замечаниями.
+    needs_review_with_warnings: int
+    # Проверенные в текущем месяце по часам системы (APP_TIMEZONE): «2026-11», число, сумма.
+    verified_month: str
+    verified_month_count: int
+    verified_month_total: Decimal
+    # Документы «на проверке», прочитанные в резервном режиме (то же условие, что у
+    # POST /documents/reprocess-degraded).
+    degraded_count: int
