@@ -2,7 +2,7 @@
 // подсветка сомнительного (жёлтым) и непройденных проверок (красным), текст под полем.
 
 import { h, uniqueId } from "../dom.js";
-import { formatMoney, formatQuantity, parseMoney, toDateTimeInput } from "../format.js";
+import { formatDateTime, formatMoney, formatQuantity, parseMoney, toDateTimeInput } from "../format.js";
 import { icon } from "../icons.js";
 
 export const NUMBER_HINT = "Введите число, например 1 234,56";
@@ -121,6 +121,25 @@ export function createControl(kind, { id, options = [], readOnly = false, timeZo
   };
 }
 
+const trimZeros = (text) => (String(text).includes(".") ? String(text).replace(/0+$/, "").replace(/\.$/, "") : String(text));
+
+/** Значение для показа рядом с полем (QR, прочитанное с фото). */
+export function showForKind(kind, value, timeZone) {
+  if (value === null || value === undefined || value === "") return "—";
+  if (kind === "money") return formatMoney(value);
+  if (kind === "quantity") return formatQuantity(value);
+  if (kind === "datetime") return formatDateTime(value, timeZone);
+  return String(value);
+}
+
+/** Одно и то же значение с точки зрения человека: «10959.8» и «10959.80», время до минуты. */
+export function sameValue(kind, a, b) {
+  if (a === null || a === undefined || b === null || b === undefined) return (a ?? null) === (b ?? null);
+  if (kind === "money" || kind === "quantity") return trimZeros(a) === trimZeros(b);
+  if (kind === "datetime") return Math.floor(Date.parse(a) / 60000) === Math.floor(Date.parse(b) / 60000);
+  return String(a).replace(/\s+/g, "") === String(b).replace(/\s+/g, "");
+}
+
 /** Описание пометки справа в поле по источнику и уверенности: { text, title, doubt } или null. */
 export function describeMark(cell, threshold) {
   if (!cell || cell.value === null || cell.value === undefined) return null;
@@ -173,7 +192,7 @@ export function createFieldRow(definition, control, { id }) {
  * -> { element, rows, update(doc, failedChecks), markSent, setError, clearErrors, focus }.
  * onChange(code, result) вызывается при выходе из изменённого поля, result это { value } или { error }.
  */
-export function createFieldsForm({ definitions, meta, readOnly, onChange }) {
+export function createFieldsForm({ definitions, meta, readOnly, onChange, onTakeQr }) {
   const rows = new Map();
   const dirty = new Set();
   const groups = new Map();
@@ -182,6 +201,30 @@ export function createFieldsForm({ definitions, meta, readOnly, onChange }) {
     groups.get(definition.group).push(definition);
   }
   const optionsFor = (definition) => definition.options ?? [];
+
+  /** Значение из QR-кода рядом с полем: расходится с введённым, то кнопка «Взять из QR»;
+   *  QR победил распознанное, то показывается, что было прочитано с фото. */
+  function renderQr(entry, doc) {
+    const { definition, row } = entry;
+    const extra = row.extra;
+    extra.replaceChildren();
+    extra.hidden = true;
+    if (!doc.qr) return;
+    const code = definition.code;
+    const fromQr = doc.qr.data?.[code];
+    const current = doc.fields[code]?.value ?? null;
+    const shown = (value) => h("span", { class: "ui-num" }, showForKind(definition.kind, value, meta.timezone));
+    if (fromQr !== undefined && !sameValue(definition.kind, current, fromQr)) {
+      extra.className = "ui-field-qr";
+      extra.append(icon("qr", "ui-i-sm"), "В QR-коде: ", shown(fromQr));
+      if (!readOnly) extra.append(h("button", { class: "ui-btn ui-btn-sm", type: "button", onclick: () => onTakeQr(code, fromQr) }, "Взять из QR"));
+      extra.hidden = false;
+    } else if (doc.qr.replaced?.[code] !== undefined) {
+      extra.className = "ui-field-qr";
+      extra.append(icon("eye", "ui-i-sm"), "На фото прочитано: ", shown(doc.qr.replaced[code]));
+      extra.hidden = false;
+    }
+  }
 
   const element = h(
     "div",
@@ -231,6 +274,7 @@ export function createFieldsForm({ definitions, meta, readOnly, onChange }) {
         entry.mark = describeMark(cell, meta.confidence_threshold);
         entry.failMessage = failedChecks.get(`fields.${code}`) ?? null;
         entry.row.setState({ mark: entry.mark, failMessage: entry.failMessage, errorMessage: entry.error });
+        renderQr(entry, doc);
       }
     },
 

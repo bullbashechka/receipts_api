@@ -24,7 +24,7 @@ export function openModal(content, { labelledBy, closable = true } = {}) {
  * confirmDialog({ title, text, confirmLabel, danger }): окно с вопросом. Возвращает Promise,
  * который решается true после подтверждения и false после отмены или Esc.
  */
-export function confirmDialog({ title, text, confirmLabel = "Подтвердить", cancelLabel = "Отмена", danger = false }) {
+export function confirmDialog({ title, text, content = null, confirmLabel = "Подтвердить", cancelLabel = "Отмена", danger = false }) {
   return new Promise((resolve) => {
     const titleId = uniqueId("confirm");
     const form = h(
@@ -35,6 +35,7 @@ export function confirmDialog({ title, text, confirmLabel = "Подтверди�
         { class: "ui-dialog-body" },
         h("h2", { class: "ui-dialog-title", id: titleId }, title),
         text ? h("div", { class: "ui-muted" }, text) : null,
+        content,
       ),
       h(
         "div",
@@ -45,5 +46,28 @@ export function confirmDialog({ title, text, confirmLabel = "Подтверди�
     );
     const { dialog } = openModal(form, { labelledBy: titleId });
     dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"));
+  });
+}
+
+/**
+ * chooseDialog({ title, text, options: [{ value, label }] }): окно с выбором одного варианта
+ * кнопкой. Возвращает выбранное value или null после отмены.
+ */
+export function chooseDialog({ title, text, options, cancelLabel = "Отмена" }) {
+  return new Promise((resolve) => {
+    const titleId = uniqueId("choose");
+    const form = h(
+      "form",
+      { method: "dialog" },
+      h("div", { class: "ui-dialog-body" }, h("h2", { class: "ui-dialog-title", id: titleId }, title), text ? h("div", { class: "ui-muted" }, text) : null),
+      h(
+        "div",
+        { class: "ui-dialog-foot" },
+        h("button", { class: "ui-btn ui-btn-ghost", type: "submit", value: "" }, cancelLabel),
+        ...options.map((option) => h("button", { class: "ui-btn ui-btn-primary", type: "submit", value: option.value }, option.label)),
+      ),
+    );
+    const { dialog } = openModal(form, { labelledBy: titleId });
+    dialog.addEventListener("close", () => resolve(dialog.returnValue || null));
   });
 }

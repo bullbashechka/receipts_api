@@ -204,3 +204,24 @@ def signed_in_context(new_context, browser_user) -> BrowserContext:
 @pytest.fixture
 def signed_in_page(signed_in_context) -> Page:
     return signed_in_context.new_page()
+
+
+@pytest.fixture
+def receipt(make_document) -> dict:
+    """Чек, у которого сумма строк (5 754,80) не сходится с итогом (10 989,80)."""
+    return make_document(
+        "receipt",
+        {
+            "receipt_number": "0412",
+            "seller_name": "ТОО «Әлем Маркет»",
+            "seller_bin": "180940012345",
+            "issued_at": "2026-11-14T18:32:00",
+            "total": "10989.80",
+            "vat_total": "1511.70",
+            "payment_method": "card",
+        },
+        [
+            {"name": "Молоко", "quantity": "2", "price": "640", "amount": "1280"},
+            {"name": "Сыр", "quantity": "0.452", "price": "9900", "amount": "4474.8"},
+        ],
+    )

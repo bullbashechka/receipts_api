@@ -1,22 +1,35 @@
-// Карточка документа (задача 5.5, PRD §6.11): слева изображение, справа поля, строки и
-// проверки. Правки сохраняются сами (autosave.js), подтверждение и действия: см. actions.
+// Карточка документа (задача 5.5, PRD §6.10-§6.12): слева изображение, справа поля, строки и
+// проверки. Правки сохраняются сами (autosave.js). Внизу действия по статусу документа.
 
 import { ApiError, api } from "../api.js";
 import { createAutosave } from "../autosave.js";
 import { failedChecksMap, renderChecks } from "../components/checks.js";
-import { createFieldsForm } from "../components/fields.js";
+import { chooseDialog, confirmDialog } from "../components/dialogs.js";
+import { createFieldsForm, showForKind } from "../components/fields.js";
 import { createLines } from "../components/lines.js";
+import { showToast } from "../components/notices.js";
 import { createSplitter } from "../components/splitter.js";
 import { createViewer } from "../components/viewer.js";
 import { documentTitle, fallbackMarks, statusBadge } from "../doc-view.js";
 import { h, replaceContent } from "../dom.js";
-import { formatArrival, formatDate, formatMoney, toDateTimeInput } from "../format.js";
+import { formatArrival, toDateTimeInput } from "../format.js";
 import { icon } from "../icons.js";
 import { getMeta } from "../meta.js";
 import { startPolling } from "../poll.js";
+import { navigate } from "../router.js";
 import { loadRefs } from "../refs.js";
 
 const IN_PROGRESS = new Set(["uploaded", "processing"]);
+const TYPE_CHOICES = [
+  { value: "receipt", label: "Чек" },
+  { value: "z2", label: "Накладная З-2" },
+];
+const QR_STATUS_TEXT = {
+  read: "QR-код ОФД прочитан",
+  absent: "QR-код на фото не найден",
+  unreadable: "QR-код виден, но не прочитан",
+  multiple: "На фото несколько QR-кодов: значения из них не подставлены",
+};
 
 const ACTION_NAMES = {
   created: "Документ создан",
@@ -40,6 +53,7 @@ export function mount({ container, route, shell }) {
   let doc = null;
   let view = null;
   let polling = null;
+  let busy = false;
 
   container.classList.add("is-flush");
   shell.setCrumbs([{ label: "Реестр", href: "#/documents" }, { label: `Документ № ${id}` }]);
@@ -74,6 +88,109 @@ export function mount({ container, route, shell }) {
   };
   window.addEventListener("beforeunload", warnBeforeLeaving);
 
+  // ---------------------------------------------------------------- действия
+  const message = (error, fallback) => (error instanceof ApiError ? error.message : fallback);
+
+  /** Действие над документом: кнопки заблокированы, пока оно идёт; сбои понятно показываются. */
+  async function act(task) {
+    if (busy) return;
+    busy = true;
+    view?.renderActions(doc);
+    try {
+      await task();
+    } catch (error) {
+      if (destroyed) return;
+      if (error instanceof ApiError && error.status === 409 && typeof error.detail === "string") view?.showConflict(error.message);
+      else showToast(message(error, "Не удалось выполнить действие"));
+    } finally {
+      busy = false;
+      if (!destroyed) view?.renderActions(doc);
+    }
+  }
+
+  async function confirmDocument(acknowledged = []) {
+    // Правки, которые человек только что внёс, должны дойти до сервера раньше подтверждения.
+    await autosave.idle();
+    if (destroyed) return;
+    try {
+      const fresh = await api.post(`/documents/${id}/confirm`, { version: doc.version, acknowledged_warnings: acknowledged });
+      show(fresh);
+      showToast("Документ подтверждён");
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409 && error.detail?.warnings) {
+        // Свежие проверки уже записаны на сервере: показываем их и спрашиваем, принять ли.
+        show(await api.get(`/documents/${id}`));
+        const warnings = error.detail.warnings;
+        const accepted = await confirmDialog({
+          title: "Подтвердить с замечаниями?",
+          text: "Проверки нашли расхождения. Подтвердите, только если сверили их с документом: принятые замечания попадут в историю.",
+          content: renderChecks(warnings.map((warning) => ({ code: warning.code, result: "failed", message: warning.message, fields: [] })), meta.checks, () => {}),
+          confirmLabel: "Подтвердить с замечаниями",
+        });
+        if (accepted && !destroyed) await confirmDocument(warnings.map((warning) => warning.code));
+        return;
+      }
+      if (error instanceof ApiError && error.status === 422) {
+        view?.showMissing(error);
+        return;
+      }
+      throw error;
+    }
+  }
+
+  const unconfirmDocument = async () => {
+    show(await api.post(`/documents/${id}/unconfirm`));
+  };
+
+  async function reprocess() {
+    const userFields = Object.values(doc.fields).filter((cell) => cell.value !== null && cell.source === "user").length;
+    const kept = userFields + (doc.lines_edited ? 1 : 0);
+    const keptText = doc.lines_edited ? `${userFields} полей и строки` : `${userFields}`;
+    const agreed = await confirmDialog({
+      title: "Распознать заново?",
+      text: kept
+        ? `Ваши правки (${keptText}) сохранятся, остальные поля распознаются заново.`
+        : "Документ будет распознан заново: прежние значения заменятся новыми.",
+      confirmLabel: "Распознать заново",
+    });
+    if (!agreed || destroyed) return;
+    await autosave.idle();
+    show(await api.post(`/documents/${id}/reprocess`, { version: doc.version }));
+  }
+
+  async function fillManually() {
+    show(await api.post(`/documents/${id}/manual`, { version: doc.version }));
+  }
+
+  async function chooseType(initialChoice = null) {
+    let type = initialChoice;
+    if (type === null) {
+      type = await chooseDialog({
+        title: "Сменить тип документа?",
+        text: "Значения прежнего типа будут заменены: поля, строки и проверки очистятся. Если документ уже распознавался, поля нового типа извлекаются из сохранённого текста.",
+        options: TYPE_CHOICES.filter((choice) => choice.value !== doc.type),
+      });
+    }
+    if (type === null || destroyed) return;
+    await autosave.idle();
+    show(await api.post(`/documents/${id}/type`, { version: doc.version, type }));
+  }
+
+  async function deleteDocument() {
+    const agreed = await confirmDialog({
+      title: "Удалить документ?",
+      text: "Файл и данные документа удалятся без возможности восстановить.",
+      confirmLabel: "Удалить",
+      danger: true,
+    });
+    if (!agreed || destroyed) return;
+    await api.delete(`/documents/${id}`);
+    showToast("Документ удалён");
+    navigate("#/documents");
+  }
+
+  const downloadExcel = () => api.download(`/documents/${id}/export.xlsx`, undefined, "Документ.xlsx");
+
   // ---------------------------------------------------------------- построение экрана
   const structureKey = (d) => `${d.type}|${d.status === "needs_review"}|${Boolean(d.file_format)}|${d.status}`;
 
@@ -89,7 +206,6 @@ export function mount({ container, route, shell }) {
     const typeMeta = initial.type === "unknown" ? null : meta.document_types[initial.type];
     const hasImage = Boolean(initial.file_format);
     let activeTab = "fields";
-    let failed = new Map();
 
     // ---- левая часть
     const viewer = hasImage ? createViewer({ documentId: id, pages: initial.pages }) : null;
@@ -118,6 +234,10 @@ export function mount({ container, route, shell }) {
               },
             });
           },
+          onTakeQr: (code, value) => {
+            autosave.queue({ fields: { [code]: value } });
+            // Поле обновится по ответу сервера; пока оно показывает прежнее значение.
+          },
         })
       : null;
     const lines = typeMeta
@@ -131,7 +251,10 @@ export function mount({ container, route, shell }) {
         })
       : null;
     const linesTitle = h("div", { class: "ui-group-title ui-label-mono" });
+    const linesHint = h("div", { class: "ui-field-msg is-fail", hidden: true });
     const checksBox = h("div", {});
+    const qrSlot = h("div", {});
+    const chooserSlot = h("div", {});
     const fieldsPanel = h("div", { class: "ui-tab-panel", role: "tabpanel" });
     const ocrPanel = h("div", { class: "ui-tab-panel", role: "tabpanel", hidden: true });
     const historyPanel = h("div", { class: "ui-tab-panel", role: "tabpanel", hidden: true });
@@ -139,12 +262,13 @@ export function mount({ container, route, shell }) {
     if (typeMeta) {
       replaceContent(
         fieldsPanel,
+        qrSlot,
         form.element,
-        h("div", { class: "ui-group" }, linesTitle, lines.element),
+        h("div", { class: "ui-group" }, linesTitle, linesHint, lines.element),
         h("div", { class: "ui-group" }, h("div", { class: "ui-group-title ui-label-mono" }, "Проверки"), checksBox),
       );
     } else {
-      replaceContent(fieldsPanel, h("div", { class: "ui-banner" }, icon("info"), h("span", {}, "Тип документа не определён.")));
+      replaceContent(fieldsPanel, chooserSlot);
     }
 
     function focusPath(path) {
@@ -199,7 +323,7 @@ export function mount({ container, route, shell }) {
       } catch (error) {
         if (destroyed) return;
         loaded.delete("ocr");
-        replaceContent(ocrPanel, h("div", { class: "ui-muted" }, error instanceof ApiError ? error.message : "Не удалось загрузить текст"));
+        replaceContent(ocrPanel, h("div", { class: "ui-muted" }, message(error, "Не удалось загрузить текст")));
       }
     }
 
@@ -233,12 +357,42 @@ export function mount({ container, route, shell }) {
         );
       } catch (error) {
         if (destroyed) return;
-        replaceContent(historyPanel, h("div", { class: "ui-muted" }, error instanceof ApiError ? error.message : "Не удалось загрузить историю"));
+        replaceContent(historyPanel, h("div", { class: "ui-muted" }, message(error, "Не удалось загрузить историю")));
       }
     }
 
-    // ---- панель справа
+    // ---- нижняя панель: индикатор сохранения и действия по статусу
+    const actionsSlot = h("div", { class: "ui-actions" });
     const conflictSlot = h("div", {});
+
+    function actionButton(label, options, onclick) {
+      return h(
+        "button",
+        { class: options.class ?? "ui-btn", type: "button", disabled: busy || options.disabled, title: options.title ?? null, onclick: () => act(onclick) },
+        options.icon ? icon(options.icon) : null,
+        label,
+      );
+    }
+
+    function renderActions(current) {
+      const buttons = [];
+      buttons.push(actionButton("Удалить", { class: "ui-btn ui-btn-ghost ui-btn-danger", icon: "trash" }, deleteDocument));
+      const canRestart = Boolean(current.file_format) && (current.status === "needs_review" || current.status === "failed");
+      if (canRestart) buttons.push(actionButton("Распознать заново", { icon: "refresh" }, reprocess));
+      if (current.status === "needs_review" && current.type !== "unknown") buttons.push(actionButton("Сменить тип", {}, () => chooseType()));
+      if (current.status === "failed") buttons.push(actionButton("Заполнить вручную", {}, fillManually));
+      if (current.status === "needs_review" || current.status === "verified") {
+        buttons.push(
+          actionButton("Скачать Excel", { icon: "download", disabled: current.status !== "verified", title: current.status === "verified" ? null : "Excel доступен после подтверждения" }, downloadExcel),
+        );
+      }
+      if (current.status === "needs_review") {
+        buttons.push(actionButton("Подтвердить", { class: "ui-btn ui-btn-primary", disabled: current.type === "unknown", title: current.type === "unknown" ? "Сначала выберите тип документа" : null }, () => confirmDocument()));
+      }
+      if (current.status === "verified") buttons.push(actionButton("Снять подтверждение", {}, unconfirmDocument));
+      replaceContent(actionsSlot, ...buttons);
+    }
+
     const panel = h(
       "section",
       { class: "ui-panel" },
@@ -246,7 +400,7 @@ export function mount({ container, route, shell }) {
       noticeSlot,
       tabList,
       h("div", { class: "ui-panel-body" }, conflictSlot, fieldsPanel, ocrPanel, historyPanel),
-      h("div", { class: "ui-actionbar" }, indicator, h("span", { class: "ui-spacer" })),
+      h("div", { class: "ui-actionbar" }, indicator, h("span", { class: "ui-spacer" }), actionsSlot),
     );
 
     if (viewer) split.append(viewer.element, createSplitter(split), panel);
@@ -261,9 +415,55 @@ export function mount({ container, route, shell }) {
       replaceContent(noticeSlot, node);
     }
 
+    function renderQrBlock(current) {
+      const qr = current.qr;
+      if (!qr || current.type !== "receipt") {
+        replaceContent(qrSlot);
+        return;
+      }
+      const parts = [];
+      for (const code of ["fiscal_sign", "rnm", "total", "issued_at"]) {
+        if (qr.data?.[code] === undefined) continue;
+        const kind = typeMeta.header.find((item) => item.code === code)?.kind ?? "text";
+        const label = typeMeta.header.find((item) => item.code === code)?.label ?? code;
+        parts.push(`${label}: ${showForKind(kind, qr.data[code], meta.timezone)}`);
+      }
+      const match = current.checks.find((check) => check.code === "QR_MATCH");
+      const badge = match?.result === "passed" ? h("span", { class: "ui-badge ui-badge-verified" }, "Совпадает") : match?.result === "failed" ? h("span", { class: "ui-badge ui-badge-failed" }, "Расходится") : null;
+      replaceContent(
+        qrSlot,
+        h(
+          "div",
+          { class: "ui-qr" },
+          h("span", { class: "ui-qr-icon" }, icon("qr", "ui-i-sm")),
+          h("div", {}, h("div", { class: "ui-qr-title" }, QR_STATUS_TEXT[qr.status] ?? "QR-код"), parts.length ? h("div", { class: "ui-caption" }, `${parts.join(" · ")}. Поля с пометкой QR взяты из него.`) : null),
+          badge,
+        ),
+      );
+    }
+
+    function renderChooser(current) {
+      if (current.type !== "unknown") return;
+      if (current.status !== "needs_review") {
+        replaceContent(chooserSlot, h("div", { class: "ui-banner" }, icon("info"), h("span", {}, "Тип документа не определён.")));
+        return;
+      }
+      replaceContent(
+        chooserSlot,
+        h(
+          "div",
+          { class: "ui-chooser" },
+          h("div", { class: "ui-chooser-title" }, "Тип документа не определён"),
+          h("div", { class: "ui-muted" }, "Выберите тип, и появятся поля для заполнения. Если документ уже распознавался, значения будут извлечены из сохранённого текста."),
+          h("div", { class: "ui-chooser-buttons" }, ...TYPE_CHOICES.map((choice) => h("button", { class: "ui-btn ui-btn-primary", type: "button", disabled: busy, onclick: () => act(() => chooseType(choice.value)) }, choice.label))),
+        ),
+      );
+    }
+
     return {
       key: structureKey(initial),
       element: split,
+      renderActions,
 
       apply(current) {
         title.textContent = documentTitle(current);
@@ -275,13 +475,21 @@ export function mount({ container, route, shell }) {
         if (current.run_number > 1) parts.push(`прогон ${current.run_number}`);
         replaceContent(metaLine, ...parts.flatMap((part, index) => (index ? [h("span", {}, "·"), h("span", {}, part)] : [h("span", {}, part)])));
         renderNotice(current);
+        renderActions(current);
         viewer?.update(current.pages);
 
-        if (!typeMeta) return;
-        failed = failedChecksMap(current.checks);
+        if (!typeMeta) {
+          renderChooser(current);
+          return;
+        }
+        const failed = failedChecksMap(current.checks);
         form.update(current, failed);
         lines.update(current, failed);
+        renderQrBlock(current);
         linesTitle.textContent = `Строки · ${current.lines.length}`;
+        const noLines = current.checks.find((check) => check.code === "NO_LINES" && check.result === "failed");
+        linesHint.hidden = !noLines;
+        linesHint.textContent = noLines ? "Строки не извлечены: добавьте их по изображению." : "";
         const failures = current.checks.filter((check) => check.result === "failed").length;
         failedBadge.hidden = failures === 0;
         failedBadge.textContent = String(failures);
@@ -289,10 +497,10 @@ export function mount({ container, route, shell }) {
         if (activeTab === "history" && loaded.has("history")) loadHistory();
       },
 
-      showConflict(message) {
+      showConflict(text) {
         replaceContent(
           conflictSlot,
-          h("div", { class: "ui-banner is-fail" }, icon("alert"), h("span", {}, message), h("span", { class: "ui-spacer" }), h("button", { class: "ui-btn ui-btn-sm", type: "button", onclick: reloadAfterConflict }, "Обновить")),
+          h("div", { class: "ui-banner is-fail" }, icon("alert"), h("span", {}, text), h("span", { class: "ui-spacer" }), h("button", { class: "ui-btn ui-btn-sm", type: "button", onclick: reloadAfterConflict }, "Обновить")),
         );
       },
 
@@ -300,11 +508,38 @@ export function mount({ container, route, shell }) {
         replaceContent(conflictSlot);
       },
 
+      /** 422 при подтверждении: не заполнены обязательные поля, они отмечаются и первое получает фокус. */
+      showMissing(error) {
+        selectTab("fields");
+        let first = null;
+        const errors = fieldErrorsOf(error);
+        for (const [path, text] of Object.entries(errors)) {
+          const field = /^fields\.(\w+)$/.exec(path);
+          if (field && form) {
+            form.setError(field[1], text);
+            first ??= () => form.focus(field[1]);
+          }
+          const cell = /^lines\.(\d+)\.(\w+)$/.exec(path);
+          if (cell && lines) first ??= () => lines.focusCell(Number(cell[1]) + 1, cell[2]);
+        }
+        showToast(errors.type ?? "Заполните обязательные поля, они отмечены красным");
+        first?.();
+      },
+
       destroy() {
         lines?.flushDeletes();
         viewer?.destroy();
       },
     };
+  }
+
+  function fieldErrorsOf(error) {
+    const result = {};
+    for (const item of Array.isArray(error.detail) ? error.detail : []) {
+      const path = (item.loc ?? []).filter((part, index) => !(index === 0 && part === "body")).join(".");
+      result[path] = String(item.msg ?? "");
+    }
+    return result;
   }
 
   // ---------------------------------------------------------------- загрузка и опрос
@@ -341,7 +576,7 @@ export function mount({ container, route, shell }) {
       view = null;
       show(fresh);
     } catch (error) {
-      view?.showConflict(error instanceof ApiError ? error.message : "Не удалось обновить");
+      view?.showConflict(message(error, "Не удалось обновить"));
     }
   }
 
@@ -353,7 +588,7 @@ export function mount({ container, route, shell }) {
         "div",
         { class: "ui-empty" },
         h("div", { class: "ui-empty-title" }, notFound ? "Документ не найден" : "Не удалось открыть документ"),
-        h("div", { class: "ui-muted" }, notFound ? "Возможно, его удалили." : error instanceof ApiError ? error.message : "Нет связи с сервером"),
+        h("div", { class: "ui-muted" }, notFound ? "Возможно, его удалили." : message(error, "Нет связи с сервером")),
         h("a", { class: "ui-btn", href: "#/documents" }, "К реестру"),
       ),
     );
