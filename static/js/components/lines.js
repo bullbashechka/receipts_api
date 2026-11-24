@@ -2,7 +2,7 @@
 // правка сохраняется при выходе из ячейки, удаление можно отменить 5 секунд.
 
 import { h, uniqueId } from "../dom.js";
-import { formatMoney, parseMoney } from "../format.js";
+import { centsToMoney, formatMoney, moneyToCents } from "../format.js";
 import { icon } from "../icons.js";
 import { getCategories, ratesFor } from "../refs.js";
 import { showToast } from "./notices.js";
@@ -10,19 +10,6 @@ import { createControl, describeMark } from "./fields.js";
 
 const UNDO_MS = 5000;
 const STICKY_NAME_OFFSET = { z2: 56 };
-
-function toCents(text) {
-  const parsed = parseMoney(text);
-  if (parsed === null) return 0n;
-  const [whole, fraction = ""] = parsed.split(".");
-  return BigInt(whole) * 100n + BigInt((fraction + "00").slice(0, 2));
-}
-
-function centsToMoney(cents) {
-  const whole = cents / 100n;
-  const fraction = String(cents % 100n).padStart(2, "0");
-  return `${whole}.${fraction}`;
-}
 
 /**
  * createLines({ docType, definitions, meta, readOnly, getDocDate, onChange, onFocus }) ->
@@ -44,7 +31,7 @@ export function createLines({ docType, definitions, meta, readOnly, getDocDate, 
   // ---- итог по колонке сумм
   function recomputeTotal() {
     let sum = 0n;
-    for (const row of rows) if (!row.pendingDelete) sum += toCents(row.controls.get(totalCode)?.input.value ?? "");
+    for (const row of rows) if (!row.pendingDelete) sum += moneyToCents(row.controls.get(totalCode)?.input.value ?? "");
     totalCell.textContent = formatMoney(centsToMoney(sum));
   }
 

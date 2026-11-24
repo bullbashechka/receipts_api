@@ -1,13 +1,20 @@
 """Команды управления. Запуск: python manage.py <раздел> <действие> [параметры].
 
-Сейчас есть один раздел, справочник ставок НДС (PRD §6.9):
+Разделы:
 
+    справочник ставок НДС (PRD §6.9)
     python manage.py vat-rates list
     python manage.py vat-rates add --code vat10 --name "10%" --percent 10 --from 2027-01-01
     python manage.py vat-rates close --code vat16 --to 2026-12-31
 
-Справочник общий для всех пользователей, а ролей в системе нет, поэтому изменять его
-через публичное API нельзя. В Docker: docker compose exec api python manage.py ...
+    справочник категорий расходов (PRD §6.14)
+    python manage.py categories list
+    python manage.py categories add --name "Канцтовары"
+
+Справочники общие для всех пользователей, а ролей в системе нет, поэтому ставки изменяются
+только здесь, а новые категории добавляет администратор (в веб-интерфейсе их можно только
+выбирать: созданная одним пользователем категория появилась бы у всех).
+В Docker: docker compose exec api python manage.py ...
 """
 
 import argparse
@@ -19,11 +26,18 @@ from decimal import Decimal, InvalidOperation
 import psycopg
 
 from config import DATABASE_URL
-from db import close_vat_rate, fetch_vat_rates, save_vat_rate
+from db import (
+    close_vat_rate,
+    fetch_categories,
+    fetch_vat_rates,
+    save_category,
+    save_vat_rate,
+)
 from review import recheck_waiting_documents
 
 CODE_PATTERN = re.compile(r"[a-z0-9_]{1,20}")
 CENTS = Decimal("0.01")
+MAX_CATEGORY_NAME = 100
 
 
 def _decimal(value: str) -> Decimal:
@@ -75,6 +89,12 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="последний день действия, ГГГГ-ММ-ДД",
     )
+
+    categories = sections.add_parser("categories", help="справочник категорий расходов")
+    category_actions = categories.add_subparsers(dest="action", required=True)
+    category_actions.add_parser("list", help="показать все категории")
+    add_category = category_actions.add_parser("add", help="добавить категорию")
+    add_category.add_argument("--name", required=True, help="название, до 100 символов")
 
     return parser
 
@@ -156,18 +176,49 @@ def _close_rate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _list_categories() -> int:
+    with psycopg.connect(DATABASE_URL) as conn:
+        categories = fetch_categories(conn=conn)
+
+    for category in categories:
+        print(f"{category.id:<6}{category.name}")
+    return 0
+
+
+def _add_category(args: argparse.Namespace) -> int:
+    name: str = args.name.strip()
+
+    if not name:
+        return _fail("Пустое название категории")
+    if len(name) > MAX_CATEGORY_NAME:
+        return _fail(f"Название категории длиннее {MAX_CATEGORY_NAME} символов")
+
+    try:
+        with psycopg.connect(DATABASE_URL) as conn:
+            created = save_category(conn=conn, name=name)
+    except psycopg.errors.UniqueViolation:
+        return _fail(f"Категория «{name}» уже существует")
+
+    print(f"Добавлена категория «{created.name}» (номер {created.id})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
-    match args.action:
-        case "list":
+    match (args.section, args.action):
+        case ("vat-rates", "list"):
             return _list_rates()
-        case "add":
+        case ("vat-rates", "add"):
             return _add_rate(args)
-        case "close":
+        case ("vat-rates", "close"):
             return _close_rate(args)
+        case ("categories", "list"):
+            return _list_categories()
+        case ("categories", "add"):
+            return _add_category(args)
 
-    raise AssertionError(f"неизвестное действие: {args.action}")
+    raise AssertionError(f"неизвестное действие: {args.section} {args.action}")
 
 
 if __name__ == "__main__":

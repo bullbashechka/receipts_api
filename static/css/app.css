@@ -497,3 +497,14 @@ button.ui-stat { font: inherit; color: inherit; background: var(--surface); }
 /* Ручной ввод: одна колонка, форма не растягивается на весь экран */
 .ui-manual-body { padding-left: var(--space-8); padding-right: var(--space-8); }
 .ui-manual-body > * { max-width: 1040px; }
+
+/* Расходы */
+.ui-presets { display: inline-flex; gap: var(--space-2); }
+.ui-period { display: inline-flex; align-items: center; gap: var(--space-2); font-size: 13px; color: var(--muted); }
+.ui-period .ui-input { width: 150px; height: 32px; }
+.ui-stats td:first-child, .ui-stats th:first-child { padding-left: var(--space-5); }
+.ui-stats tfoot td { height: 48px; font-weight: 600; border-top: 1px solid var(--line); border-bottom: 0; }
+.ui-stats tfoot td:first-child { padding-left: var(--space-5); }
+.ui-share { display: flex; align-items: center; gap: var(--space-3); min-width: 160px; }
+.ui-share .ui-progress { flex: 1; }
+.ui-stats-note { padding: var(--space-3) var(--space-5) var(--space-4); }

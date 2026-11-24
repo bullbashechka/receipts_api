@@ -13,9 +13,9 @@ import { matchRoute, navigate, onRouteChange, rememberReturnTo, takeReturnTo } f
 import * as cardScreen from "./screens/card.js";
 import * as loginScreen from "./screens/login.js";
 import * as manualScreen from "./screens/manual.js";
-import { placeholder } from "./screens/placeholder.js";
 import * as registerScreen from "./screens/register.js";
 import * as registryScreen from "./screens/registry.js";
+import * as statsScreen from "./screens/stats.js";
 import * as uploadScreen from "./screens/upload.js";
 import { logout, onSessionEnd, session, startSession } from "./session.js";
 import { startPolling } from "./poll.js";
@@ -28,7 +28,7 @@ const SCREENS = {
   manual: manualScreen,
   registry: registryScreen,
   document: cardScreen,
-  stats: placeholder("Расходы"),
+  stats: statsScreen,
 };
 
 const TITLES = {

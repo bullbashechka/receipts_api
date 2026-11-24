@@ -156,3 +156,40 @@ export function formatArrival(value, timeZone) {
   const thisYear = partsIn(timeZone, new Date()).year;
   return p.year === thisYear ? `${p.day}.${p.month} ${p.hour}:${p.minute}` : `${p.day}.${p.month}.${p.year}`;
 }
+
+
+/** Сумма строкой («1234.56») в копейках BigInt: складывать суммы без потери точности. */
+export function moneyToCents(text) {
+  const parsed = parseMoney(text);
+  if (parsed === null) return 0n;
+  const [whole, fraction = ""] = parsed.split(".");
+  return BigInt(whole) * 100n + BigInt((fraction + "00").slice(0, 2));
+}
+
+/** Копейки BigInt обратно в строку для API и formatMoney: 123456n -> «1234.56». */
+export function centsToMoney(cents) {
+  return `${cents / 100n}.${String(cents % 100n).padStart(2, "0")}`;
+}
+
+const dateParts = (date) => date.split("-").map(Number);
+const toIsoDate = (utcMs) => new Date(utcMs).toISOString().slice(0, 10);
+
+/** Следующий день: «2026-11-30» -> «2026-12-01». */
+export function nextDay(date) {
+  const [year, month, day] = dateParts(date);
+  return toIsoDate(Date.UTC(year, month - 1, day + 1));
+}
+
+/** Первый и последний день месяца, в котором лежит дата. */
+export function monthBounds(date, shiftMonths = 0) {
+  const [year, month] = dateParts(date);
+  const first = Date.UTC(year, month - 1 + shiftMonths, 1);
+  const last = Date.UTC(year, month + shiftMonths, 0);
+  return { first: toIsoDate(first), last: toIsoDate(last) };
+}
+
+/** Первый и последний день года, в котором лежит дата. */
+export function yearBounds(date) {
+  const [year] = dateParts(date);
+  return { first: `${year}-01-01`, last: `${year}-12-31` };
+}
