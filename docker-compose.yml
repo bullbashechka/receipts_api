@@ -101,9 +101,11 @@ services:
 
   # Хранилище исходных файлов и страниц. Публичного доступа и подписанных ссылок нет: браузер
   # получает файлы только через API (PRD §6.3). Порт 9001 это веб-консоль администратора.
-  # Версия закреплена: образ MinIO без тега меняется без предупреждения.
+  # Версия закреплена: образ MinIO без тега меняется без предупреждения. Официальные образы MinIO
+  # больше не публикуются (quay.io отвечает 401, на Docker Hub их нет), поэтому взята
+  # общественная сборка pgsty/minio: тот же сервер MinIO с теми же командами и переменными.
   minio:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Задайте MINIO_ROOT_USER в .env}
@@ -121,7 +123,7 @@ services:
   # MinIO для тестов: одноразовый, в памяти, на порту 9002. Ключи фиксированные (порт
   # открыт только локально) и совпадают с pytest.ini.
   test_minio:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: server /data
     environment:
       MINIO_ROOT_USER: test-access
