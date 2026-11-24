@@ -53,3 +53,17 @@ def test_meta_describes_settings_and_document_fields(client: TestClient):
         "Доверенность",
     }
     assert next(c for c in z2["line"] if c["code"] == "vat_rate")["kind"] == "vat_rate"
+
+
+def test_meta_names_every_check_that_documents_can_get(
+    client: TestClient, make_document
+):
+    # У пройденной проверки нет текста: название для списка проверок берётся из /meta.
+    names = client.get("/meta").json()["checks"]
+    codes = set()
+    for doc_type in ("receipt", "z2"):
+        document = make_document(doc_type, {}, [])
+        codes |= {check["code"] for check in document["checks"]}
+
+    assert codes <= set(names)
+    assert names["LINES_TOTAL"] == "Сумма строк совпадает с итогом"

@@ -105,17 +105,18 @@ def test_stored_session_opens_registry_directly(signed_in_page: Page, browser_us
         signed_in_page.get_by_role("link", name=name).wait_for()
 
 
-def test_link_to_document_opens_it_after_login(page: Page, browser_user):
+def test_link_to_document_opens_it_after_login(page: Page, browser_user, make_document):
     # Ссылка из Telegram-бота: сессии нет, после входа открывается нужная карточка.
-    page.goto("/ui/#/documents/57")
+    document = make_document("receipt", {"receipt_number": "57"}, [])
+    page.goto(f"/ui/#/documents/{document['id']}")
     page.get_by_role("heading", name="Вход").wait_for()
 
     page.get_by_label("Email").fill(browser_user["email"])
     page.get_by_label("Пароль").fill(browser_user["password"])
     page.get_by_role("button", name="Войти").click()
 
-    page.get_by_role("heading", name="Документ № 57").wait_for()
-    assert page.url.endswith("#/documents/57")
+    page.get_by_role("heading", name="Чек № 57").wait_for()
+    assert page.url.endswith(f"#/documents/{document['id']}")
 
 
 def test_expired_access_token_is_refreshed_silently(signed_in_page: Page):

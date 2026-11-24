@@ -10,6 +10,7 @@ import { createShell } from "./components/shell.js";
 import { h, replaceContent } from "./dom.js";
 import { loadMeta } from "./meta.js";
 import { matchRoute, navigate, onRouteChange, rememberReturnTo, takeReturnTo } from "./router.js";
+import * as cardScreen from "./screens/card.js";
 import * as loginScreen from "./screens/login.js";
 import { placeholder } from "./screens/placeholder.js";
 import * as registerScreen from "./screens/register.js";
@@ -25,7 +26,7 @@ const SCREENS = {
   upload: uploadScreen,
   manual: placeholder("Ввод вручную"),
   registry: registryScreen,
-  document: placeholder((route) => `Документ № ${route.params.id}`),
+  document: cardScreen,
   stats: placeholder("Расходы"),
 };
 

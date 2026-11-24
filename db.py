@@ -231,7 +231,7 @@ _REGISTRY_KEYS = (
 _DOCUMENT_COLUMNS = (
     "id, type, type_source, status, source, version, created_at, updated_at, "
     "confirmed_at, warnings_count, file_name, file_format, page_count, run_number, "
-    "last_error AS failure_reason, ocr_engine, parse_mode, recognition, "
+    "last_error AS failure_reason, ocr_engine, parse_mode, recognition, lines_edited, "
     f"fields, {', '.join(_REGISTRY_KEYS)}"
 )
 

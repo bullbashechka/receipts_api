@@ -9,6 +9,7 @@ import { confirmDialog } from "../components/dialogs.js";
 import { multiChip, periodChip, singleChip, textChip } from "../components/filters.js";
 import { closePopover } from "../components/popover.js";
 import { showToast } from "../components/notices.js";
+import { documentTitle, fallbackMarks, statusBadge } from "../doc-view.js";
 import { h, replaceContent } from "../dom.js";
 import { formatArrival, formatDate, formatMoney, plural } from "../format.js";
 import { icon } from "../icons.js";
@@ -20,16 +21,8 @@ import { refreshSummary } from "../summary.js";
 const PAGE_SIZE = 20;
 const DEFAULT_SORT = "-uploaded_at";
 const SORTS = new Set(["date", "-date", "uploaded_at", "-uploaded_at", "total", "-total"]);
-const TYPE_LABELS = { receipt: "Чек", z2: "З-2", unknown: "Документ" };
 const MONTHS = ["январе", "феврале", "марте", "апреле", "мае", "июне", "июле", "августе", "сентябре", "октябре", "ноябре", "декабре"];
 const IN_PROGRESS = new Set(["uploaded", "processing"]);
-const BADGES = {
-  uploaded: "ui-badge",
-  processing: "ui-badge ui-badge-processing",
-  needs_review: "ui-badge ui-badge-review",
-  verified: "ui-badge ui-badge-verified",
-  failed: "ui-badge ui-badge-failed",
-};
 
 // ---------------------------------------------------------------- состояние и адрес
 
@@ -88,27 +81,18 @@ const sameSet = (a, b) => a.length === b.length && a.every((item) => b.includes(
 
 // ---------------------------------------------------------------- разметка частей
 
-function documentTitle(item) {
-  const label = TYPE_LABELS[item.type] ?? "Документ";
-  if (item.type === "unknown") return `Документ № ${item.id}`;
-  return `${label} № ${item.registry.doc_number ?? "—"}`;
-}
-
 function documentSubtitle(item) {
   return item.registry.counterparty_name ?? (item.type === "unknown" ? item.file_name : null) ?? "";
 }
 
 function statusCell(item, meta) {
-  const name = meta.statuses[item.status] ?? item.status_name;
-  const nodes = [h("span", { class: BADGES[item.status] }, name.charAt(0).toUpperCase() + name.slice(1))];
+  const nodes = [statusBadge(meta, item.status)];
   if (item.status === "failed" && item.failure_reason) nodes.push(h("div", { class: "ui-err" }, item.failure_reason));
   return nodes;
 }
 
 function marksCell(item) {
-  const marks = [];
-  if (item.fallback_ocr) marks.push(h("span", { class: "ui-mark", title: "Текст прочитан запасным распознаванием (Tesseract)" }, "OCR"));
-  if (item.fallback_parse) marks.push(h("span", { class: "ui-mark", title: "Поля разобраны правилами, без языковой модели" }, "Разбор"));
+  const marks = fallbackMarks(item);
   return marks.length ? h("span", { class: "ui-marks" }, ...marks) : null;
 }
 

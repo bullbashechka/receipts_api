@@ -33,10 +33,32 @@ function messageOf(status, detail) {
   if (detail && typeof detail === "object" && !Array.isArray(detail) && detail.message) {
     return detail.message;
   }
-  if (Array.isArray(detail) && detail[0]?.msg) return detail[0].msg;
+  if (Array.isArray(detail) && detail[0]?.msg) return validationText(detail[0]);
   if (status === 0) return "Нет связи с сервером";
   if (status === 503) return "Сервис временно недоступен, попробуйте позже";
   return `Ошибка запроса (код ${status})`;
+}
+
+// Встроенные ошибки проверки значений приходят с сервера по-английски: переводим известные.
+const VALIDATION_TEXTS = {
+  decimal_parsing: "Введите число, например 1 234,56",
+  decimal_type: "Введите число, например 1 234,56",
+  greater_than_equal: "Значение не может быть отрицательным",
+  greater_than: "Значение должно быть больше нуля",
+  decimal_max_places: "Слишком много знаков после запятой",
+  decimal_max_digits: "Слишком большое число",
+  date_parsing: "Введите дату в формате ГГГГ-ММ-ДД",
+  date_from_datetime_parsing: "Введите дату в формате ГГГГ-ММ-ДД",
+  datetime_parsing: "Введите дату и время",
+  datetime_from_date_parsing: "Введите дату и время",
+  int_parsing: "Введите целое число",
+  string_too_long: "Слишком длинный текст",
+  missing: "Поле обязательно",
+};
+
+function validationText(item) {
+  if (VALIDATION_TEXTS[item.type]) return VALIDATION_TEXTS[item.type];
+  return String(item.msg ?? "").replace(/^Value error, /, "");
 }
 
 /** Ошибки 422 по полям: { "fields.total": "текст", "lines.0.name": "текст" }. */
@@ -45,7 +67,7 @@ export function fieldErrors(error) {
   if (!(error instanceof ApiError) || !Array.isArray(error.detail)) return result;
   for (const item of error.detail) {
     const path = (item.loc ?? []).filter((part, index) => !(index === 0 && part === "body"));
-    result[path.join(".")] = item.msg;
+    result[path.join(".")] = validationText(item);
   }
   return result;
 }

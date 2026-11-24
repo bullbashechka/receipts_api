@@ -7,6 +7,7 @@
 
 from fastapi import APIRouter
 
+from checks import CHECK_NAMES
 from config import APP_TIMEZONE, CONFIDENCE_THRESHOLD
 from documents import (
     HEADER_GROUPS,
@@ -69,6 +70,7 @@ def get_meta() -> MetaOut:
         max_file_bytes=MAX_FILE_BYTES,
         statuses={status.value: name for status, name in STATUS_NAMES.items()},
         sources=dict(SOURCE_NAMES),
+        checks=dict(CHECK_NAMES),
         document_types={
             doc_type: MetaDocumentTypeOut(
                 name=TYPE_NAMES[doc_type],

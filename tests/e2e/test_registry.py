@@ -89,7 +89,7 @@ def test_tile_sets_the_status_filter_and_it_survives_going_back_from_a_document(
     expect(signed_in_page.locator("tbody tr")).to_have_count(1)
     assert "status=needs_review" in signed_in_page.url
     signed_in_page.get_by_role("link", name="Чек № 21").click()
-    signed_in_page.get_by_role("heading", name=re.compile("^Документ № ")).wait_for()
+    signed_in_page.get_by_role("heading", name="Чек № 21").wait_for()
 
     signed_in_page.go_back()
 

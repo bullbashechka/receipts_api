@@ -212,6 +212,8 @@ class DocumentOut(BaseModel):
     file_format: str | None
     page_count: int | None
     run_number: int
+    # Человек менял строки: «Распознать заново» их сохранит (PRD §6.10).
+    lines_edited: bool = False
     # Причина статуса «ошибка обработки», на русском; в остальных статусах пусто.
     failure_reason: str | None
     # Чем документ распознан: luna6, tesseract или mixed; llm или rules (PRD §6.5, §6.7).
@@ -358,6 +360,8 @@ class MetaOut(BaseModel):
     max_file_bytes: int
     statuses: dict[str, str]
     sources: dict[str, str]
+    # Название проверки по коду (для пройденных проверок, у которых нет текста).
+    checks: dict[str, str]
     document_types: dict[str, MetaDocumentTypeOut]
 
 
