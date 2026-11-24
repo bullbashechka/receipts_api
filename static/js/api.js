@@ -57,8 +57,10 @@ const VALIDATION_TEXTS = {
 };
 
 function validationText(item) {
-  if (VALIDATION_TEXTS[item.type]) return VALIDATION_TEXTS[item.type];
-  return String(item.msg ?? "").replace(/^Value error, /, "");
+  const text = String(item.msg ?? "").replace(/^Value error, /, "");
+  // Тексты проекта уже по-русски («Поле обязательно для подтверждения: Итог»): их не трогаем.
+  if (/[А-Яа-яЁё]/.test(text)) return text;
+  return VALIDATION_TEXTS[item.type] ?? text;
 }
 
 /** Ошибки 422 по полям: { "fields.total": "текст", "lines.0.name": "текст" }. */
@@ -67,6 +69,9 @@ export function fieldErrors(error) {
   if (!(error instanceof ApiError) || !Array.isArray(error.detail)) return result;
   for (const item of error.detail) {
     const path = (item.loc ?? []).filter((part, index) => !(index === 0 && part === "body"));
+    // У создания документа тело это объединение по типу: в пути ошибки есть метка типа
+    // («receipt.fields.total»), для интерфейса она лишняя.
+    if ((path[0] === "receipt" || path[0] === "z2") && (path[1] === "fields" || path[1] === "lines")) path.shift();
     result[path.join(".")] = validationText(item);
   }
   return result;

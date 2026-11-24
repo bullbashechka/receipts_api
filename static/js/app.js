@@ -12,6 +12,7 @@ import { loadMeta } from "./meta.js";
 import { matchRoute, navigate, onRouteChange, rememberReturnTo, takeReturnTo } from "./router.js";
 import * as cardScreen from "./screens/card.js";
 import * as loginScreen from "./screens/login.js";
+import * as manualScreen from "./screens/manual.js";
 import { placeholder } from "./screens/placeholder.js";
 import * as registerScreen from "./screens/register.js";
 import * as registryScreen from "./screens/registry.js";
@@ -24,7 +25,7 @@ const SCREENS = {
   login: loginScreen,
   register: registerScreen,
   upload: uploadScreen,
-  manual: placeholder("Ввод вручную"),
+  manual: manualScreen,
   registry: registryScreen,
   document: cardScreen,
   stats: placeholder("Расходы"),
@@ -44,8 +45,19 @@ const root = document.getElementById("root");
 let shell = null;
 let cleanup = null;
 let renderCount = 0;
+// Экран с несохранёнными данными (ручной ввод) просит спросить, прежде чем уйти с него.
+let leaveGuard = null;
+let currentHash = null;
 
 async function render() {
+  if (leaveGuard !== null && session.user !== null && currentHash !== null && location.hash !== currentHash) {
+    // Уходим с экрана, на котором есть несохранённое: спрашиваем. Отказ возвращает адрес.
+    const allowed = await leaveGuard();
+    if (!allowed) {
+      history.replaceState(null, "", currentHash);
+      return;
+    }
+  }
   const current = ++renderCount;
   if (location.hash === "" || location.hash === "#") {
     navigate("#/documents", { replace: true });
@@ -70,6 +82,7 @@ async function render() {
 
   cleanup?.();
   cleanup = null;
+  leaveGuard = null;
   document.title = `${TITLES[route.name]} · Чеки и накладные`;
 
   let container = root;
@@ -94,7 +107,8 @@ async function render() {
     refreshSummary().catch(() => {});
   }
 
-  const result = await SCREENS[route.name].mount({ container, route, shell });
+  const result = await SCREENS[route.name].mount({ container, route, shell, setLeaveGuard: (guard) => (leaveGuard = guard) });
+  currentHash = location.hash;
   const stale = current !== renderCount;
   if (typeof result === "function") {
     if (stale) result();

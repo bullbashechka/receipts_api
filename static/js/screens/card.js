@@ -1,7 +1,7 @@
 // Карточка документа (задача 5.5, PRD §6.10-§6.12): слева изображение, справа поля, строки и
 // проверки. Правки сохраняются сами (autosave.js). Внизу действия по статусу документа.
 
-import { ApiError, api } from "../api.js";
+import { ApiError, api, fieldErrors } from "../api.js";
 import { createAutosave } from "../autosave.js";
 import { failedChecksMap, renderChecks } from "../components/checks.js";
 import { chooseDialog, confirmDialog } from "../components/dialogs.js";
@@ -584,7 +584,7 @@ export function mount({ container, route, shell }) {
       showMissing(error) {
         selectTab("fields");
         let first = null;
-        const errors = fieldErrorsOf(error);
+        const errors = fieldErrors(error);
         for (const [path, text] of Object.entries(errors)) {
           const field = /^fields\.(\w+)$/.exec(path);
           if (field && form) {
@@ -594,7 +594,7 @@ export function mount({ container, route, shell }) {
           const cell = /^lines\.(\d+)\.(\w+)$/.exec(path);
           if (cell && lines) first ??= () => lines.focusCell(Number(cell[1]) + 1, cell[2]);
         }
-        showToast(errors.type ?? "Заполните обязательные поля, они отмечены красным");
+        showToast("Заполните обязательные поля, они отмечены красным");
         first?.();
       },
 
@@ -603,15 +603,6 @@ export function mount({ container, route, shell }) {
         viewer?.destroy();
       },
     };
-  }
-
-  function fieldErrorsOf(error) {
-    const result = {};
-    for (const item of Array.isArray(error.detail) ? error.detail : []) {
-      const path = (item.loc ?? []).filter((part, index) => !(index === 0 && part === "body")).join(".");
-      result[path] = String(item.msg ?? "");
-    }
-    return result;
   }
 
   // ---------------------------------------------------------------- загрузка и опрос

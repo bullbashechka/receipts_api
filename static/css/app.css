@@ -493,3 +493,7 @@ button.ui-stat { font: inherit; color: inherit; background: var(--surface); }
 .ui-chooser-title { font-size: 16px; line-height: 22px; font-weight: 600; }
 .ui-chooser-buttons { display: flex; gap: var(--space-2); flex-wrap: wrap; }
 .ui-field-qr .ui-btn { margin-left: var(--space-1); }
+
+/* Ручной ввод: одна колонка, форма не растягивается на весь экран */
+.ui-manual-body { padding-left: var(--space-8); padding-right: var(--space-8); }
+.ui-manual-body > * { max-width: 1040px; }

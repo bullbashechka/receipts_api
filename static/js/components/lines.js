@@ -158,12 +158,12 @@ export function createLines({ docType, definitions, meta, readOnly, getDocDate, 
     if (row.id !== null) onChange();
   }
 
-  function addRow() {
+  function addRow(focus = true) {
     const row = createRow(null);
     rows.push(row);
     tbody.append(row.element);
     renumber();
-    row.controls.get("name")?.input.focus();
+    if (focus) row.controls.get("name")?.input.focus();
   }
 
   // ---- синхронизация с ответом сервера
@@ -189,7 +189,7 @@ export function createLines({ docType, definitions, meta, readOnly, getDocDate, 
   // «Итого» перед суммой, сама сумма под своей колонкой.
   const footCells = definitions.map((definition, index) => {
     if (definition.code === "name") {
-      const cell = h("td", { class: "ui-sticky" }, readOnly ? null : h("button", { class: "ui-btn ui-btn-sm ui-btn-ghost", type: "button", onclick: addRow }, icon("plus", "ui-i-sm"), "Добавить строку"));
+      const cell = h("td", { class: "ui-sticky" }, readOnly ? null : h("button", { class: "ui-btn ui-btn-sm ui-btn-ghost", type: "button", onclick: () => addRow() }, icon("plus", "ui-i-sm"), "Добавить строку"));
       if (nameOffset) cell.style.left = `${nameOffset}px`;
       return cell;
     }
@@ -310,6 +310,57 @@ export function createLines({ docType, definitions, meta, readOnly, getDocDate, 
             if (!target) continue;
             setCellError(target.row, match[2], text);
             target.row.dirty.delete(match[2]);
+          }
+        },
+      };
+    },
+
+    addRow,
+
+    /** Справочник ставок НДС заново по дате документа (форма ручного ввода: дату ввели позже). */
+    refreshOptions() {
+      lastDocDate = getDocDate();
+      for (const row of rows) {
+        for (const definition of definitions) {
+          if (definition.kind !== "vat_rate") continue;
+          const control = row.controls.get(definition.code);
+          const current = control.read().value;
+          control.setOptions(rateOptions(current), current);
+        }
+      }
+    },
+
+    /**
+     * Строки для создания документа: { ok, lines, reject(errors) }. Пустые строки пропускаются.
+     * Значение, которое не разобрать, отмечается в ячейке, и ok будет false.
+     */
+    collect() {
+      const included = [];
+      const lines = [];
+      let ok = true;
+      for (const row of rows) {
+        const item = {};
+        for (const definition of definitions) {
+          const result = row.controls.get(definition.code).read();
+          if (result.error) {
+            setCellError(row, definition.code, result.error);
+            ok = false;
+          } else if (result.value !== null && result.value !== undefined) {
+            item[definition.code] = result.value;
+          }
+        }
+        if (Object.keys(item).length === 0) continue;
+        included.push(row);
+        lines.push(item);
+      }
+      return {
+        ok,
+        lines,
+        reject(errors) {
+          for (const [path, text] of Object.entries(errors)) {
+            const match = /^lines\.(\d+)\.(\w+)$/.exec(path);
+            const row = match ? included[Number(match[1])] : null;
+            if (row) setCellError(row, match[2], text);
           }
         },
       };

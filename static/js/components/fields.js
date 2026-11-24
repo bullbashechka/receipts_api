@@ -306,5 +306,30 @@ export function createFieldsForm({ definitions, meta, readOnly, onChange, onTake
     focus(code) {
       rows.get(code)?.control.input.focus();
     },
+
+    /** Значение поля из формы (для зависимых справочников). */
+    read(code) {
+      return rows.get(code)?.control.read().value ?? null;
+    },
+
+    /**
+     * Форма целиком для создания документа: { ok, fields }. Пустые поля не передаются.
+     * Значение, которое не разобрать, отмечается под полем, и ok будет false.
+     */
+    collect() {
+      const fields = {};
+      let ok = true;
+      for (const [code, entry] of rows) {
+        const result = entry.control.read();
+        if (result.error) {
+          entry.error = result.error;
+          entry.row.setState({ errorMessage: result.error });
+          ok = false;
+        } else if (result.value !== null && result.value !== false) {
+          fields[code] = result.value;
+        }
+      }
+      return { ok, fields };
+    },
   };
 }
