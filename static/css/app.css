@@ -382,18 +382,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .ui-auth-form { padding: var(--space-6); display: grid; gap: var(--space-4); }
 .ui-auth-form label { display: grid; gap: 6px; font-size: 13px; color: var(--muted); }
 
-/* ---------- Узкий экран ---------- */
-@media (max-width: 1279px) {
-  .ui-app, .ui-app.is-rail { grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--topbar-h) auto minmax(0, 1fr); height: auto; min-height: 100vh; }
-  .ui-sidebar { grid-row: auto; flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }
-  .ui-split { grid-template-columns: minmax(0, 1fr); height: auto; }
-  .ui-viewer { height: 60vh; }
-  .ui-splitter { display: none; }
-  .ui-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .ui-grid-3 { grid-template-columns: minmax(0, 1fr); }
-  .ui-hero, .ui-page { padding-left: var(--space-4); padding-right: var(--space-4); }
-}
-
 /* ---------- Приложение: дополнения к дизайн-системе ---------- */
 [hidden] { display: none !important; }
 .ui-center { text-align: center; }
@@ -508,3 +496,63 @@ button.ui-stat { font: inherit; color: inherit; background: var(--surface); }
 .ui-share { display: flex; align-items: center; gap: var(--space-3); min-width: 160px; }
 .ui-share .ui-progress { flex: 1; }
 .ui-stats-note { padding: var(--space-3) var(--space-5) var(--space-4); }
+
+/* ---------- Узкий экран (PRD §6.18) ----------
+   Интерфейс рассчитан на окно от 1280 px. Меньше: одна колонка, меню строкой над
+   содержимым, страница прокручивается целиком. Отдельной мобильной версии нет. */
+.ui-page > * { min-width: 0; }
+.ui-page { grid-template-columns: minmax(0, 1fr); }
+
+@media (max-width: 1279px) {
+  .ui-app, .ui-app.is-rail { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); height: auto; min-height: 100vh; }
+  .ui-topbar { grid-row: 1; flex-wrap: wrap; }
+  .ui-sidebar { grid-row: 2; flex-direction: row; align-items: center; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }
+  .ui-main { grid-row: 3; overflow: visible; }
+  .ui-main.is-flush { overflow: visible; }
+  .ui-app .ui-brand, .ui-app .ui-nav-section, .ui-app .ui-user-mail, .ui-app .ui-nav-soon,
+  .ui-app.is-rail .ui-nav-section, .ui-app.is-rail .ui-user-mail, .ui-app.is-rail .ui-nav-soon { display: none; }
+  .ui-nav { display: flex; padding: 6px var(--space-3); gap: var(--space-1); }
+  .ui-nav-item { flex: none; }
+  .ui-nav-count { margin-left: var(--space-1); }
+  .ui-sidebar-foot { margin: 0 0 0 auto; padding: 6px var(--space-3); border-top: 0; }
+  .ui-app.is-rail .ui-hide-rail { display: inline; }
+  .ui-app.is-rail .ui-show-rail { display: none; }
+  .ui-app.is-rail .ui-nav-item { justify-content: flex-start; padding: 0 var(--space-3); }
+  .ui-crumbs { flex: 1 1 auto; min-width: 0; padding: 0 var(--space-4); overflow: hidden; text-overflow: ellipsis; height: var(--topbar-h); }
+  .ui-search { width: auto; flex: 1 1 220px; height: var(--topbar-h); }
+
+  .ui-hero { padding: var(--space-6) var(--space-4) 96px; }
+  .ui-hero h1 { font-size: 26px; line-height: 32px; }
+  .ui-hero p { font-size: 16px; }
+  .ui-hero-row { flex-direction: column; align-items: flex-start; }
+  .ui-page { padding-left: var(--space-4); padding-right: var(--space-4); }
+  .ui-grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ui-grid-3 { grid-template-columns: minmax(0, 1fr); }
+
+  .ui-split, .ui-split.is-single { grid-template-columns: minmax(0, 1fr); height: auto; }
+  .ui-viewer { height: 56vh; }
+  .ui-splitter { display: none; }
+  .ui-panel { min-height: 0; }
+  .ui-panel-body { overflow: visible; }
+  .ui-actionbar { position: sticky; bottom: 0; z-index: 5; flex-wrap: wrap; }
+  .ui-actions { justify-content: flex-start; }
+  .ui-manual-body { padding-left: var(--space-5); padding-right: var(--space-5); }
+
+  .ui-file { grid-template-columns: 32px minmax(0, 1fr); }
+  .ui-file .ui-progress { grid-column: 2; }
+  .ui-file-result { grid-column: 1 / -1; justify-content: flex-start; }
+  .ui-auth-band { padding: var(--space-6) var(--space-4); }
+  .ui-auth-card { width: calc(100% - 32px); max-width: 400px; }
+  .ui-searchbox, .ui-toolbar .ui-searchbox { width: 100%; }
+}
+
+@media (max-width: 640px) {
+  .ui-actionbar { position: static; }
+  .ui-actionbar .ui-btn { height: 32px; padding: 0 var(--space-3); font-size: 13px; }
+  .ui-field { grid-template-columns: minmax(0, 1fr); }
+  .ui-field-label { padding-top: 0; padding-bottom: 4px; }
+  .ui-field-msg, .ui-field-qr { grid-column: 1; }
+  .ui-grid-4 { grid-template-columns: minmax(0, 1fr); }
+  .ui-period .ui-input { width: 130px; }
+  .ui-toasts { left: var(--space-4); right: var(--space-4); bottom: var(--space-4); }
+}

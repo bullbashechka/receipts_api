@@ -8,7 +8,7 @@ Every user sees only their own documents. You sign in with email and password, a
 
 ## Stack
 
-Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), OpenCV and numpy (preprocessing, QR codes), Tesseract (fallback OCR), luna6 and OpenAI over httpx (recognition), Docker, pytest, pip-tools (dependency lock files).
+Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), OpenCV and numpy (preprocessing, QR codes), Tesseract (fallback OCR), luna6 and OpenAI over httpx (recognition), a web interface in plain ES modules without a build step (Onest and JetBrains Mono fonts), Docker, pytest, Playwright (browser tests), pip-tools (dependency lock files).
 
 ## Running it
 
@@ -40,7 +40,9 @@ Compose starts the API on port 8000, the main database on 5432, the test databas
 
 Postgres sets its password when the database is first created, and changing `POSTGRES_PASSWORD` later doesn't change it. If you ran the project before this setting existed, recreate the database with `docker compose down -v`. That deletes its data.
 
-API docs once it's running: http://127.0.0.1:8000/docs
+The web interface once it's running: http://127.0.0.1:8000/ (the root redirects to `/ui/`). API docs: http://127.0.0.1:8000/docs
+
+New expense categories are added by an administrator: `docker compose exec api python manage.py categories add --name "Stationery"` (`categories list` shows them all). The interface only lets people choose a category: one created by a user would appear for everybody.
 
 For development with auto-reload, run only the database and Redis in Docker and the API on your machine:
 
@@ -135,7 +137,8 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | GET | /me | Current user | yes |
 | POST | /documents | Enter a receipt or a Z-2 delivery note by hand | yes |
 | POST | /documents/upload | Upload 1 to 20 files (JPG, PNG, HEIC, PDF): each becomes a document and is queued | yes |
-| GET | /documents | Registry: your documents with filters, search and sorting, paginated | yes |
+| GET | /documents | Registry: your documents with filters, search and sorting, paginated; `newer_than=<id>` keeps only newer ones | yes |
+| GET | /documents/summary | Registry summary: documents by status, verified this month, how many were read in a fallback mode | yes |
 | GET | /documents/stats | Your spending by category over a period | yes |
 | GET | /documents/{id} | One of your documents: fields, lines, confidence and source of every value | yes |
 | PATCH | /documents/{id} | Edit the fields and lines of a document that needs review | yes |
@@ -148,13 +151,14 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | POST | /documents/{id}/manual | Open a document whose processing failed for manual entry | yes |
 | GET | /documents/{id}/file | Download the original file | yes |
 | GET | /documents/{id}/pages/{n}/image | A page as PNG, `variant=original` or `processed` | yes |
-| GET | /documents/{id}/ocr-text | The recognised text, page by page | yes |
+| GET | /documents/{id}/ocr-text | The recognised text, page by page, and where the current field values lie in it (`matches`) | yes |
 | GET | /documents/{id}/export.xlsx | Download a verified document as Excel | yes |
 | GET | /exports/registry.xlsx | Download the registry of verified documents as Excel | yes |
 | GET | /documents/{id}/audit | Who changed what in a document, and when | yes |
 | GET | /vat-rates | VAT rates with the dates they apply | no |
 | POST | /categories | Create a category | yes |
 | GET | /categories | List categories | no |
+| GET | /meta | Field descriptions, status and check names, time zone and thresholds for the interface | no |
 | GET | /ping | Health check | no |
 
 Response codes:
@@ -462,6 +466,20 @@ The slow-service budget: 45 seconds to read the text and 45 to detect the type a
 
 "Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends all the documents that were read in a fallback mode through the main pipeline again.
 
+## Web interface
+
+The API serves the interface itself: http://127.0.0.1:8000/ redirects to `/ui/`. It is a single-page application in plain ES modules, with no build step and no framework (the `static/` directory), in Russian, designed for a window of 1280 px or wider; on a narrow screen (for example from a link in the future Telegram bot) the screens stack into one column. Its look is described by the design system "Cheques and invoices" (in Russian, "Чеки и накладные"): tokens in `static/css/tokens.css`, styles in `static/css/app.css`, icons in `static/js/icons.js`, the Onest and JetBrains Mono fonts (SIL OFL, license texts next to them) in `static/fonts/`.
+
+- **Sign-in and registration.** A sign-in lasts 30 days in every browser tab: the refresh token lives in `localStorage`, the access token only in page memory. A link to a document card without a session opens the sign-in screen and then the card. If the sign-in stops working mid-task, a "Sign in again" window appears over the screen and nothing typed is lost. "Sign out" signs out in all tabs at once.
+- **Upload.** Files can be dropped anywhere in the window. Each file goes in its own request (three at a time) with its own progress; a file that is too big is rejected without being sent. A duplicate links to the existing document and, for one that failed, suggests "Reprocess". Uploading continues while you look at other screens. A line under the list says images and text go to luna6 and OpenAI.
+- **Registry.** A status summary (a tile sets the filter), filters, search, sorting and pages, all kept in the address, so "Back" from a card returns the same selection. Rows being processed refresh every 3 seconds. New documents (from another tab or the bot) are not inserted into the table by themselves: a "New documents: N, show" banner appears above it. Bulk delete, "Registry to Excel" (with the number of verified documents) and "Reprocess all" for documents read in a fallback mode.
+- **Document card.** The image on the left (wheel zoom, drag, pages, original / processed), fields, lines and checks on the right; the border between them can be dragged. Uncertain fields are yellow with a percentage, fields of failed checks red with the text of the check. Edits are saved automatically when you leave a field or a cell (there is no Save button), and a deleted line can be restored for 5 seconds. The "OCR text" tab highlights the value of the selected field, "History" shows the journal. At the bottom are the actions for the status: Confirm (with the warnings window), Unconfirm, Reprocess, Change type, Fill manually, Download Excel, Delete.
+- **Manual entry.** The same form without an image: "Save" and "Save and confirm". Leaving a filled form asks for confirmation.
+- **Expenses.** Spending by category over a period (this month, last month, this year or your own dates; the end is included) with a share and a total, optionally with unverified receipts. Return receipts are not subtracted yet.
+- **Telegram.** The screen arrives together with the bot.
+
+Interface security: the `Content-Security-Policy` header (`default-src 'self'`) is set only on the interface pages, so Swagger at `/docs` works as before. The interface has no inline scripts, no `style` attributes and no resources from other domains, and data is rendered without `innerHTML`.
+
 ## Data schema
 
 Ten tables:
@@ -637,6 +655,8 @@ What's covered:
 - configuration: the service refuses to start with a short `JWT_SECRET` and doesn't print it, and `.env.example` lists every variable of the spec and contains no secrets;
 - logs: the `X-Request-ID` header (kept, replaced when invalid), exactly one record per request with the path template, a 500 for an unhandled error in a sync and an async route with the details only in the log, the request id inside records written from an async route, and that passwords and tokens never reach the logs through the whole sign-in, refresh and sign-out flow.
 
+Browser tests of the interface live in `tests/e2e/` and run on Playwright: the real server is started in a thread on top of the test database and Redis, while luna6 and OpenAI are replaced. Install the browsers once with `playwright install chromium firefox` (the Playwright version is pinned to the browsers already cached in `~/Library/Caches/ms-playwright`). By default the tests run in Chromium; `E2E_BROWSERS=chromium,firefox pytest` runs both. If a browser is not installed, its tests are skipped. The browser time zone is deliberately set to New York to check that the screen shows Almaty time, and a security policy violation or a script error on the page fails the test. The other tests can be run on their own: `pytest tests --ignore=tests/e2e`.
+
 Before each test the tables and the cache are cleared. Before each test a user is also created automatically and their token is added to requests. Tests that need no such user are marked `@pytest.mark.no_auth`. Test order and repeated runs don't affect the results.
 
 ## Plans
@@ -646,7 +666,8 @@ Before each test the tables and the cache are cleared. Before each test a user i
 - A mode that never sends documents to outside services (Tesseract and rules only).
 - Checking the QR parameters and the operators' domains against real receipts (the evaluation set of the specification).
 - Measuring the upload of 20 files of 10 MB against a real MinIO: `scripts/bench_upload.py --confirm` (the server's own work takes about 0.8 s, writing to storage is added on top).
-- A web interface.
+- The "Telegram" screen in the web interface (with the bot).
+- A dark theme for the interface.
 - Rate limiting for sign-in attempts.
 
 ## License
