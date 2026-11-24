@@ -187,3 +187,44 @@ def test_header_fields_have_a_kind(doc_type, code, kind):
 )
 def test_line_fields_have_a_kind(doc_type, code, kind):
     assert cf.line_kind(doc_type, code) == kind
+
+
+# --- где значение лежит в тексте (подсветка во вкладке «Текст OCR») ---
+
+
+def fragments(kind, value, text):
+    return [text[start:end] for start, end in cf.find_spans(kind, value, text)]
+
+
+def test_spans_of_an_amount_point_into_the_original_text_across_digit_gaps():
+    text = "ИТОГО 1 050,00 тг\nНДС 144,83"
+
+    assert fragments("money", "1050.00", text) == ["1 050,00"]
+
+
+def test_spans_of_a_moment_cover_its_date_and_its_time():
+    text = "Дата 14.11.2026 18:32:15"
+
+    found = fragments("datetime", "2026-11-14T18:32:00+05:00", text)
+
+    assert sorted(found) == ["14.11.2026", "18:32"]
+
+
+def test_spans_of_a_name_ignore_spacing_and_case():
+    text = "ТОО  «ӘЛЕМ\n  МАРКЕТ»\nБИН 180940012345"
+
+    assert fragments("text", "ТОО «Әлем Маркет»", text) == ["ТОО  «ӘЛЕМ\n  МАРКЕТ»"]
+
+
+def test_spans_are_empty_for_a_value_that_is_not_in_the_text():
+    assert cf.find_spans("money", "999.00", "ИТОГО 100,00") == []
+
+
+def test_spans_are_counted_in_the_text_without_handwriting_marks():
+    # Вкладка «Текст OCR» показывает текст без меток ⟦⟧, позиции даются в нём.
+    text = "Номер ⟦45⟧"
+    plain = text.replace("⟦", "").replace("⟧", "")
+
+    ((start, end),) = cf.find_spans("number", "45", text)
+
+    assert plain[start:end] == "45"

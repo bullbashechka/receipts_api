@@ -192,7 +192,7 @@ export function createFieldRow(definition, control, { id }) {
  * -> { element, rows, update(doc, failedChecks), markSent, setError, clearErrors, focus }.
  * onChange(code, result) вызывается при выходе из изменённого поля, result это { value } или { error }.
  */
-export function createFieldsForm({ definitions, meta, readOnly, onChange, onTakeQr }) {
+export function createFieldsForm({ definitions, meta, readOnly, onChange, onTakeQr, onFocus }) {
   const rows = new Map();
   const dirty = new Set();
   const groups = new Map();
@@ -240,6 +240,7 @@ export function createFieldsForm({ definitions, meta, readOnly, onChange, onTake
           const row = createFieldRow(definition, control, { id });
           const entry = { definition, control, row, error: null };
           rows.set(definition.code, entry);
+          control.input.addEventListener("focus", () => onFocus?.(definition.code));
           control.input.addEventListener("input", () => {
             dirty.add(definition.code);
             if (entry.error) {

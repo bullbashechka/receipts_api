@@ -160,11 +160,25 @@ class OcrPageOut(BaseModel):
     text: str
 
 
+class OcrMatchOut(BaseModel):
+    """Где в тексте страницы лежит текущее значение поля (для подсветки во вкладке «Текст OCR»).
+    Позиции start и end в тексте этой страницы из ответа."""
+
+    scope: str
+    line_id: int | None
+    code: str
+    page_number: int
+    start: int
+    end: int
+
+
 class OcrTextOut(BaseModel):
     """Распознанный текст документа по страницам (PRD §6.5)."""
 
     ocr_engine: str | None
     pages: list[OcrPageOut]
+    # Места текста, где лежат текущие значения полей документа.
+    matches: list[OcrMatchOut] = Field(default_factory=list)
 
 
 class RegistryOut(BaseModel):

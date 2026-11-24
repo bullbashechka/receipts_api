@@ -238,6 +238,7 @@ export function mount({ container, route, shell }) {
             autosave.queue({ fields: { [code]: value } });
             // Поле обновится по ответу сервера; пока оно показывает прежнее значение.
           },
+          onFocus: (code) => highlight({ scope: "header", code, lineId: null, label: typeMeta.header.find((item) => item.code === code)?.label ?? code }),
         })
       : null;
     const lines = typeMeta
@@ -248,6 +249,7 @@ export function mount({ container, route, shell }) {
           readOnly,
           getDocDate: docDate,
           onChange: () => autosave.queue(lines.buildPatch()),
+          onFocus: (lineId, code) => highlight({ scope: "line", code, lineId, label: typeMeta.line.find((item) => item.code === code)?.label ?? code }),
         })
       : null;
     const linesTitle = h("div", { class: "ui-group-title ui-label-mono" });
@@ -292,11 +294,11 @@ export function mount({ container, route, shell }) {
         tab.panel.hidden = tab.key !== key;
         tabButtons.get(tab.key).setAttribute("aria-selected", String(tab.key === key));
       }
-      if (key === "ocr" && !loaded.has("ocr")) {
-        loaded.add("ocr");
-        loadOcr();
+      if (key === "ocr") loadOcr().then(() => applyHighlight());
+      if (key === "history") {
+        loaded.add("history");
+        loadHistory();
       }
-      if (key === "history") loadHistory();
     }
     const tabList = h(
       "div",
@@ -308,23 +310,93 @@ export function mount({ container, route, shell }) {
       }),
     );
 
-    async function loadOcr() {
-      replaceContent(ocrPanel, h("div", { class: "ui-muted" }, "Загрузка…"));
-      try {
-        const data = await api.get(`/documents/${id}/ocr-text`);
-        if (destroyed) return;
-        const pages = data.pages.filter((page) => page.text.trim());
-        replaceContent(
-          ocrPanel,
-          ...(pages.length
-            ? pages.map((page) => h("div", { class: "ui-ocr-page" }, h("div", { class: "ui-caption" }, `Страница ${page.page_number}${page.ocr_engine ? ` · ${page.ocr_engine}` : ""}`), h("pre", { class: "ui-ocr" }, page.text)))
-            : [h("div", { class: "ui-muted" }, "Текст на изображении не распознан")]),
-        );
-      } catch (error) {
-        if (destroyed) return;
-        loaded.delete("ocr");
-        replaceContent(ocrPanel, h("div", { class: "ui-muted" }, message(error, "Не удалось загрузить текст")));
+    // ---- текст OCR: подсветка значения выбранного поля
+    // Позиции фрагментов отдаёт сервер (matches): значение ищется в тексте теми же правилами,
+    // что и уверенность поля, в JavaScript этот поиск не повторяется.
+    let ocrData = null;
+    let ocrVersion = null;
+    let ocrLoading = null;
+    let selected = null;
+    const ocrNote = h("div", { class: "ui-caption ui-ocr-note" });
+    const ocrBody = h("div", {});
+    replaceContent(ocrPanel, ocrNote, ocrBody);
+    const pagePres = new Map();
+
+    function ensureOcr() {
+      if (ocrData !== null && ocrVersion === doc?.version) return Promise.resolve();
+      if (ocrData === null) replaceContent(ocrBody, h("div", { class: "ui-muted" }, "Загрузка…"));
+      ocrLoading ??= api
+        .get(`/documents/${id}/ocr-text`)
+        .then((data) => {
+          ocrData = data;
+          ocrVersion = doc.version;
+          renderOcr();
+        })
+        .catch((error) => {
+          if (!destroyed) replaceContent(ocrBody, h("div", { class: "ui-muted" }, message(error, "Не удалось загрузить текст")));
+        })
+        .finally(() => {
+          ocrLoading = null;
+        });
+      return ocrLoading;
+    }
+
+    function renderOcr() {
+      if (destroyed) return;
+      pagePres.clear();
+      const pages = ocrData.pages.filter((page) => page.text.trim());
+      replaceContent(
+        ocrBody,
+        ...(pages.length
+          ? pages.map((page) => {
+              const pre = h("pre", { class: "ui-ocr" }, page.text);
+              pagePres.set(page.page_number, { pre, text: page.text });
+              return h("div", { class: "ui-ocr-page" }, h("div", { class: "ui-caption" }, `Страница ${page.page_number}${page.ocr_engine ? ` · ${page.ocr_engine}` : ""}`), pre);
+            })
+          : [h("div", { class: "ui-muted" }, "Текст на изображении не распознан")]),
+      );
+      applyHighlight();
+    }
+
+    /** Режет текст страницы на куски: обычный текст и фрагменты в mark (только узлы, без разметки). */
+    function applyHighlight() {
+      let total = 0;
+      let firstMark = null;
+      for (const [pageNumber, { pre, text }] of pagePres) {
+        const spans = (selected && ocrData
+          ? ocrData.matches.filter((match) => match.page_number === pageNumber && match.scope === selected.scope && match.code === selected.code && (selected.scope === "header" || match.line_id === selected.lineId))
+          : []
+        )
+          .map((match) => [match.start, match.end])
+          .sort((a, b) => a[0] - b[0]);
+        const nodes = [];
+        let cursor = 0;
+        for (const [start, end] of spans) {
+          if (start < cursor) continue;
+          if (start > cursor) nodes.push(text.slice(cursor, start));
+          const mark = h("mark", {}, text.slice(start, end));
+          firstMark ??= mark;
+          nodes.push(mark);
+          cursor = end;
+          total += 1;
+        }
+        nodes.push(text.slice(cursor));
+        replaceContent(pre, ...nodes);
       }
+      if (!selected) ocrNote.textContent = "Выберите поле слева: его значение подсветится в тексте.";
+      else ocrNote.textContent = total ? `Поле «${selected.label}»: найдено в тексте ${total} ${total === 1 ? "раз" : "раза"}` : `Поле «${selected.label}»: значение не найдено в тексте`;
+      if (firstMark && !ocrPanel.hidden) firstMark.scrollIntoView({ block: "center" });
+    }
+
+    async function highlight(next) {
+      selected = next;
+      if (!hasImage) return;
+      if (ocrData === null || ocrVersion !== doc?.version) await ensureOcr();
+      else applyHighlight();
+    }
+
+    function loadOcr() {
+      return ensureOcr();
     }
 
     function labelOfPath(path) {

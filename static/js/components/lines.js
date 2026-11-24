@@ -25,10 +25,10 @@ function centsToMoney(cents) {
 }
 
 /**
- * createLines({ docType, definitions, meta, readOnly, getDocDate, onChange }) ->
+ * createLines({ docType, definitions, meta, readOnly, getDocDate, onChange, onFocus }) ->
  * { element, update(doc, failedChecks), buildPatch(), flushDeletes(), focusCell(position, code) }.
  */
-export function createLines({ docType, definitions, meta, readOnly, getDocDate, onChange }) {
+export function createLines({ docType, definitions, meta, readOnly, getDocDate, onChange, onFocus }) {
   const rows = [];
   const totalCode = docType === "z2" ? "amount_with_vat" : "amount";
   const nameOffset = STICKY_NAME_OFFSET[docType] ?? 0;
@@ -92,6 +92,7 @@ export function createLines({ docType, definitions, meta, readOnly, getDocDate, 
         options: definition.kind === "category" ? categoryOptions() : definition.kind === "vat_rate" ? rateOptions(null) : [],
       });
       row.controls.set(definition.code, control);
+      control.input.addEventListener("focus", () => onFocus?.(row.id, definition.code));
       control.input.addEventListener("input", () => {
         row.dirty.add(definition.code);
         if (row.errors.has(definition.code)) setCellError(row, definition.code, null);
