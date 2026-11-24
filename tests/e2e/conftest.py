@@ -33,6 +33,36 @@ REFRESH_KEY = "receipts.refresh_token"
 BROWSER_TIMEZONE = "America/New_York"
 
 
+class RequestGate:
+    """Удерживает запросы страницы к адресу, пока тест не вызовет release(). Так в тесте видно
+    состояние «передаётся»: файл уже ушёл, ответа ещё нет. Каждый удержанный запрос
+    завершается явно, поэтому после теста ничего не остаётся висеть."""
+
+    def __init__(self, page: Page, url) -> None:
+        self.page = page
+        self.url = url
+        self.held: list = []
+        self.released = False
+        page.route(url, self._handle)
+
+    def _handle(self, route) -> None:
+        if self.released:
+            route.continue_()
+        else:
+            self.held.append(route)
+
+    def wait_for(self, count: int) -> None:
+        """Ждёт, пока страница пришлёт указанное число запросов."""
+        while len(self.held) < count:
+            self.page.wait_for_timeout(50)
+
+    def release(self) -> None:
+        self.released = True
+        for route in self.held:
+            route.continue_()
+        self.held.clear()
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if "/tests/e2e/" in str(item.path).replace(os.sep, "/"):

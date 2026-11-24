@@ -288,7 +288,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .ui-drop-title { font-size: 16px; line-height: 22px; font-weight: 500; }
 .ui-files { display: grid; }
 .ui-file {
-  display: grid; grid-template-columns: 32px minmax(0, 1fr) 160px 210px; gap: var(--space-3); align-items: center;
+  display: grid; grid-template-columns: 32px minmax(0, 1fr) 160px 230px; gap: var(--space-3); align-items: center;
   padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--line); font-size: 13px;
 }
 .ui-file:last-child { border-bottom: 0; }
@@ -417,3 +417,11 @@ dialog.ui-modal::backdrop { background: rgba(12, 12, 11, .36); }
 .ui-auth-title { margin-top: 4px; font-size: 18px; line-height: 24px; font-weight: 600; }
 .ui-auth-heading { margin: 0; font-size: 22px; line-height: 28px; font-weight: 600; }
 .ui-auth-failure { margin-top: var(--space-12); }
+
+/* Загрузка */
+.ui-stack { display: grid; gap: var(--space-3); }
+.ui-file-result { flex-wrap: wrap; }
+.ui-file-hint { margin-top: 2px; }
+.ui-drop-button { margin-top: var(--space-2); }
+.ui-action[aria-disabled="true"] { color: var(--muted); cursor: default; }
+.ui-action[aria-disabled="true"]:hover { border-color: var(--line); }

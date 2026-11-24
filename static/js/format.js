@@ -129,3 +129,20 @@ export function sentence(text) {
   const value = String(text ?? "");
   return value.charAt(0).toUpperCase() + value.slice(1);
 }
+
+/** Размер файла: «820 КБ», «3,4 МБ». */
+export function formatFileSize(bytes) {
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(".", ",")} МБ`;
+}
+
+/** Склонение по числу: plural(3, "файл", "файла", "файлов") -> «файла». */
+export function plural(count, one, few, many) {
+  const rest100 = count % 100;
+  const rest10 = count % 10;
+  if (rest100 >= 11 && rest100 <= 14) return many;
+  if (rest10 === 1) return one;
+  if (rest10 >= 2 && rest10 <= 4) return few;
+  return many;
+}

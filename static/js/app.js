@@ -13,12 +13,13 @@ import { matchRoute, navigate, onRouteChange, rememberReturnTo, takeReturnTo } f
 import * as loginScreen from "./screens/login.js";
 import { placeholder } from "./screens/placeholder.js";
 import * as registerScreen from "./screens/register.js";
+import * as uploadScreen from "./screens/upload.js";
 import { logout, onSessionEnd, session, startSession } from "./session.js";
 
 const SCREENS = {
   login: loginScreen,
   register: registerScreen,
-  upload: placeholder("Загрузка документов", "Фото и сканы кассовых чеков и накладных З-2"),
+  upload: uploadScreen,
   manual: placeholder("Ввод вручную"),
   registry: placeholder("Реестр документов"),
   document: placeholder((route) => `Документ № ${route.params.id}`),
