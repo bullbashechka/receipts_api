@@ -53,14 +53,14 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 docker compose up -d db cache_redis minio
 alembic upgrade head
-fastapi dev api.py
+fastapi dev api.py --no-proxy-headers
 # in a second terminal:
 python worker.py
 # in a third one, if Telegram is set up:
 python bot.py
 ```
 
-In this mode the app takes the addresses from `.env`. Without `python worker.py` uploaded documents stay in the status "uploaded".
+In this mode the app takes the addresses from `.env`. Without `python worker.py` uploaded documents stay in the status "uploaded". The `--no-proxy-headers` flag makes the client address come from the connection: the application trusts `X-Forwarded-For` itself, and only from `TRUSTED_PROXIES` (see "Rate limits").
 
 The worker needs [Tesseract](https://github.com/tesseract-ocr/tesseract) with the language packs `rus`, `kaz`, `eng` and the orientation data `osd` (`apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-kaz tesseract-ocr-eng tesseract-ocr-osd`; the Docker image has them). On Windows install the build from UB Mannheim and add the `kaz` file to its `tessdata` folder; the program is found in `%LOCALAPPDATA%\Programs\Tesseract-OCR` or `Program Files`, or set `TESSERACT_CMD`. To try the recognition on one file without a database, run `python scripts/recognize_file.py photo.jpg` (add `--no-llm` or `--no-luna6` to skip the outside services).
 
@@ -175,8 +175,31 @@ Response codes:
 - 404: the document doesn't exist or belongs to someone else;
 - 409: the email is already registered, or a category with that name already exists; the document was changed in another window (an old `version`); the action isn't available in the document's current status; a document can't be confirmed until its warnings are accepted (the list is in `detail.warnings`);
 - 413: the body of an upload is too large;
+- 429: a limit is exceeded (see "Rate limits"), the `Retry-After` header says in how many seconds to try again;
 - 422: the data failed validation (an amount with more than two decimals or above the limit, a quantity of zero or with more than three decimals, a BIN that isn't twelve digits, an impossible date, a field that belongs to the other document type, a category in a Z-2 line, more than 500 lines), or the period bounds have no time zone or the end comes before the start, or required fields aren't filled in at confirmation, or there are no verified documents to export to Excel or more than 5000 of them, or an upload has no files or more than twenty;
-- 503: the file storage is down and an upload had no accepted file (the header `Retry-After: 30`), or a file can't be read from it, or the Telegram bot isn't configured (`POST /telegram/link-code`).
+- 503: the file storage is down and an upload had no accepted file (the header `Retry-After: 30`), or a file can't be read from it, or the Telegram bot isn't configured (`POST /telegram/link-code`), or the database does not answer («Сервис временно недоступен, повторите позже», `Retry-After: 5`).
+
+## Rate limits
+
+Fixed-window counters live in Redis; a window starts with the first action.
+
+| What | Limit |
+|---|---|
+| Sign-in: failed attempts per "address + email" pair | 5 a minute |
+| Sign-in: all attempts from one address | 20 a minute |
+| Registrations from one address | 10 an hour |
+| Accepted files of a user (web and Telegram together) | 100 an hour |
+| "Recognise again", a type change that parses again and "Reprocess all" (one press) | 30 an hour |
+| A user's documents in "uploaded" and "processing" | no more than 200 at once |
+| Telegram link code | 10 an hour per user |
+| `/start` with a wrong code | 10 an hour per Telegram account |
+| The instruction to an unlinked user in the bot | 1 a minute per chat |
+
+- A refusal is 429 with `Retry-After` and the text «Слишком много запросов, повторите через N секунд (минут)». A successful sign-in doesn't spend the pair limit, and a block covers only the "address + email" pair, so someone guessing from another computer doesn't lock the owner out.
+- Only accepted files spend the upload limit: duplicates and rejected files don't count. In the upload response a file over the limit has `error` «Превышен лимит загрузок» and `retry_after` in seconds; if every file of a request is rejected by a limit, the answer is 429. The web interface doesn't give such files up: they wait in the list («Превышен лимит загрузок. Продолжу в 14:32») and are sent by themselves, and a waiting file can be removed. The bot replies «Превышен лимит загрузок, повторите через N минут» and doesn't download the file.
+- The cap of 200 documents is counted in the database and works without Redis. It also covers "Recognise again" and a type change that parses again. "Reprocess all" sends as many as fit, the oldest first, and reports `count` and `total`; the interface shows «Отправлено 150 из 230. Остальные отправьте, когда эти распознаются».
+- Without Redis the other limits are not applied, and this is logged.
+- The client address comes from the connection. `X-Forwarded-For` is read only if the connection comes from an address in `TRUSTED_PROXIES` (addresses and networks separated by commas, for example `10.0.0.5,172.18.0.0/16`), and the rightmost untrusted address is taken. **In Docker on a Mac** the application sees every request from the single Docker gateway address (checked: `172.17.0.1`), so the per-address limits are shared there: 20 sign-in attempts a minute and 10 registrations an hour for the whole team. To count them separately, put a reverse proxy in front of the application that writes the real address into `X-Forwarded-For`, and add its address to `TRUSTED_PROXIES`.
 
 ## Examples
 
@@ -440,7 +463,7 @@ GET /vat-rates
 
 `valid_from` and `valid_to` are included in the period, and an empty one means no limit. Five rates are added by a migration: 12% until 31.12.2025, 16% and 5% from 01.01.2026, 0% and "no VAT".
 
-Uploading files. `files` is a multipart field with one to twenty files (JPG, PNG, HEIC or PDF, up to 10 MB each; a PDF up to 10 pages and not password protected; an image up to 50 megapixels). The format is read from the content, not from the name. The answer is `202` with a result for every file, in the order they were sent: `created`, `duplicate` (the same file was uploaded before, and the existing `document_id` comes back with its `document_status`) or `rejected` with the reason in `error`. If the storage is down and no file was accepted, the answer is `503` with `Retry-After: 30` and the same list. An accepted file becomes a document with the status "uploaded" and the type `unknown`. The worker decodes its pages and moves it to "needs review". Reading the fields from the picture is the next stage, so for now you choose the type and fill the fields in yourself.
+Uploading files. `files` is a multipart field with one to twenty files (JPG, PNG, HEIC or PDF, up to 10 MB each; a PDF up to 10 pages and not password protected; an image up to 50 megapixels). The format is read from the content, not from the name. The answer is `202` with a result for every file, in the order they were sent: `created`, `duplicate` (the same file was uploaded before, and the existing `document_id` comes back with its `document_status`) or `rejected` with the reason in `error` (and, for a limit, `retry_after`). If the storage is down and no file was accepted, the answer is `503` with `Retry-After: 30` and the same list. An accepted file becomes a document with the status "uploaded" and the type `unknown`. The worker decodes its pages and moves it to "needs review". Reading the fields from the picture is the next stage, so for now you choose the type and fill the fields in yourself.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/documents/upload \
@@ -450,8 +473,8 @@ curl -X POST http://127.0.0.1:8000/documents/upload \
 
 ```json
 [
-  {"filename": "receipt.jpg", "result": "created", "document_id": 42, "document_status": null, "error": null},
-  {"filename": "invoice.pdf", "result": "rejected", "document_id": null, "document_status": null, "error": "PDF содержит больше 10 страниц"}
+  {"filename": "receipt.jpg", "result": "created", "document_id": 42, "document_status": null, "error": null, "retry_after": null},
+  {"filename": "invoice.pdf", "result": "rejected", "document_id": null, "document_status": null, "error": "PDF содержит больше 10 страниц", "retry_after": null}
 ]
 ```
 
@@ -471,7 +494,7 @@ A worker takes each uploaded document through these stages and saves the result 
 
 The slow-service budget: 45 seconds to read the text and 45 to detect the type and parse; when it is spent the fallback starts at once, so a document never waits for minutes for a sluggish service.
 
-"Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends all the documents that were read in a fallback mode through the main pipeline again.
+"Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends the documents that were read in a fallback mode through the main pipeline again and answers `{count, total, document_ids}` (`count` is smaller than `total` if there wasn't enough room in processing).
 
 ## Telegram bot
 
@@ -479,6 +502,7 @@ The bot is the second way to send a document: photographing a receipt and forwar
 
 - **Connecting.** On the "Telegram" screen the user presses "Connect Telegram", opens the one-time link (or scans the QR code) and presses "Start". One Telegram is connected to at most one account and the other way round; a new link of an account replaces the old one and the old chat is told. Only the SHA-256 of the code is stored.
 - **Documents.** Photos and files (JPG, PNG, HEIC, PDF up to 10 MB; a multi-page PDF is one document) go through the same function as web uploads, with the source "Telegram"; a duplicate gets a link to the existing document. A file over 10 MB is refused without downloading it. An album gives one document per file and a single reply. The bot works in private chats only; an unconnected user gets instructions at most once a minute and their files are not downloaded.
+- **Limits.** The upload limit is shared with the web upload. The bot checks it, and the cap of 200 documents in processing, before downloading a file; in an album the files that didn't fit are listed in the single reply. After 10 wrong link codes in an hour even the right one is refused.
 - **The result.** After the first recognition the bot sends a summary: type, number and date, the counterparty with BIN/IIN, total and VAT, the number of lines and of fields to check, the status, a note about the fallback mode and a link to the card, or on failure the reason and advice. If the document has meanwhile been confirmed, deleted or sent to recognition again, the summary is not sent. After "Recognise again" or a type change in the web application there is no new summary. A poor-quality compressed photo gets the advice to send it as a file.
 - **Commands.** `/start`, `/help`, `/status` (the last five documents from any channel), `/unlink`.
 - **Reliability.** Each update, the long-polling offset and the reply are written to PostgreSQL in one transaction, so a restart neither accepts a file twice nor loses a reply. Replies and summaries live in an outbox table: a worker retries them after 5, 10, 20… seconds (at most 10 minutes), stops for a user who blocked the bot and marks them "expired" after 72 hours. A notification is written in the same transaction as the document's new status. Telegram being down for however long doesn't get in the way of intake and recognition.
@@ -489,7 +513,7 @@ The bot is the second way to send a document: photographing a receipt and forwar
 The API serves the interface itself: http://127.0.0.1:8000/ redirects to `/ui/`. It is a single-page application in plain ES modules, with no build step and no framework (the `static/` directory), in Russian, designed for a window of 1280 px or wider; on a narrow screen (for example from a link in the Telegram bot) the screens stack into one column. Its look is described by the design system "Cheques and invoices" (in Russian, "Чеки и накладные"): tokens in `static/css/tokens.css`, styles in `static/css/app.css`, icons in `static/js/icons.js`, the Onest and JetBrains Mono fonts (SIL OFL, license texts next to them) in `static/fonts/`.
 
 - **Sign-in and registration.** A sign-in lasts 30 days in every browser tab: the refresh token lives in `localStorage`, the access token only in page memory. A link to a document card without a session opens the sign-in screen and then the card. If the sign-in stops working mid-task, a "Sign in again" window appears over the screen and nothing typed is lost. "Sign out" signs out in all tabs at once.
-- **Upload.** Files can be dropped anywhere in the window. Each file goes in its own request (three at a time) with its own progress; a file that is too big is rejected without being sent. A duplicate links to the existing document and, for one that failed, suggests "Reprocess". Uploading continues while you look at other screens. A line under the list says images and text go to luna6 and OpenAI.
+- **Upload.** Files can be dropped anywhere in the window. Each file goes in its own request (three at a time) with its own progress; a file that is too big is rejected without being sent. A duplicate links to the existing document and, for one that failed, suggests "Reprocess". Uploading continues while you look at other screens. When the upload limit runs out or 200 documents are already in processing, the remaining files wait with a note saying when they will be sent by themselves. A line under the list says images and text go to luna6 and OpenAI.
 - **Registry.** A status summary (a tile sets the filter), filters, search, sorting and pages, all kept in the address, so "Back" from a card returns the same selection. Rows being processed refresh every 3 seconds. New documents (from another tab or the bot) are not inserted into the table by themselves: a "New documents: N, show" banner appears above it. Bulk delete, "Registry to Excel" (with the number of verified documents) and "Reprocess all" for documents read in a fallback mode.
 - **Document card.** The image on the left (wheel zoom, drag, pages, original / processed), fields, lines and checks on the right; the border between them can be dragged. Uncertain fields are yellow with a percentage, fields of failed checks red with the text of the check. Edits are saved automatically when you leave a field or a cell (there is no Save button), and a deleted line can be restored for 5 seconds. The "OCR text" tab highlights the value of the selected field, "History" shows the journal. At the bottom are the actions for the status: Confirm (with the warnings window), Unconfirm, Reprocess, Change type, Fill manually, Download Excel, Delete.
 - **Manual entry.** The same form without an image: "Save" and "Save and confirm". Leaving a filled form asks for confirmation.
@@ -637,7 +661,7 @@ Two security checks are part of `./scripts/check.sh` (see below):
 There is no CI on GitHub: every check runs locally before each push to `main` and before merging a pull request into `main`:
 
 ```bash
-./scripts/check.sh            # lock files, ruff format, ruff check, mypy, pytest, pip-audit, gitleaks
+./scripts/check.sh            # lock files, ruff format, ruff check, mypy, pytest, failure tests, pip-audit, gitleaks
 ./scripts/check.sh --fast     # only ruff, mypy and pytest, for use while working
 ```
 
@@ -683,6 +707,17 @@ What's covered:
 
 Browser tests of the interface live in `tests/e2e/` and run on Playwright: the real server is started in a thread on top of the test database and Redis, while luna6, OpenAI and Telegram are replaced. Install the browsers once with `playwright install chromium firefox` (the Playwright version is pinned to the browsers already cached in `~/Library/Caches/ms-playwright`). By default the tests run in Chromium; `E2E_BROWSERS=chromium,firefox pytest` runs both. If a browser is not installed, its tests are skipped. The browser time zone is deliberately set to New York to check that the screen shows Almaty time, and a security policy violation or a script error on the page fails the test. The other tests can be run on their own: `pytest tests --ignore=tests/e2e`.
 
+### Failure tests
+
+These tests start real `api`, `worker` and `bot` processes and "switch off" PostgreSQL, Redis, MinIO, luna6, OpenAI and Telegram one by one: small TCP proxies (`tests/failures/proxy.py`) stand between the processes and the services, and luna6, OpenAI and Telegram are replaced by fake HTTP servers. No container is stopped. A plain `pytest` skips these tests.
+
+```bash
+pytest -m failures                                          # only the tests with real processes
+pytest -m "failures or scenario" --scenario-report reports/failure-tests.md
+```
+
+The second command runs every failure scenario (including the ordinary tests marked `scenario`) and writes a table "scenario, what was checked, result, time" grouped by the sections of the specification, ready to paste into slides. The full `./scripts/check.sh` does this itself. It needs the same test services and Tesseract (without it some scenarios show as skipped).
+
 Before each test the tables and the cache are cleared. Before each test a user is also created automatically and their token is added to requests. Tests that need no such user are marked `@pytest.mark.no_auth`. Test order and repeated runs don't affect the results.
 
 ## Plans
@@ -692,7 +727,6 @@ Before each test the tables and the cache are cleared. Before each test a user i
 - Checking the QR parameters and the operators' domains against real receipts (the evaluation set of the specification).
 - Measuring the upload of 20 files of 10 MB against a real MinIO: `scripts/bench_upload.py --confirm` (the server's own work takes about 0.8 s, writing to storage is added on top).
 - A dark theme for the interface.
-- Rate limiting (sign-in, uploads, wrong link codes).
 
 ## License
 
