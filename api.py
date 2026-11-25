@@ -1,6 +1,7 @@
 import logging
 from contextlib import asynccontextmanager
 
+import psycopg
 from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
@@ -34,6 +35,10 @@ setup_logging(service="api", level=LOG_LEVEL)
 
 logger = logging.getLogger(__name__)
 
+DATABASE_UNAVAILABLE = "Сервис временно недоступен, повторите позже"
+# Через столько секунд клиенту стоит повторить запрос, если база не отвечала.
+DATABASE_RETRY_AFTER = 5
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -49,6 +54,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(psycopg.OperationalError)
+def database_unavailable(
+    request: Request, error: psycopg.OperationalError
+) -> JSONResponse:
+    """База не отвечает или в пуле не нашлось соединения (PRD §7.5)."""
+    logger.warning(f"база данных недоступна: {type(error).__name__}")
+    return JSONResponse(
+        {"detail": DATABASE_UNAVAILABLE},
+        status_code=503,
+        headers={"Retry-After": str(DATABASE_RETRY_AFTER)},
+    )
 
 
 @app.exception_handler(RateLimited)

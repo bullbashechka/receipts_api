@@ -1,5 +1,7 @@
 from fastapi.testclient import TestClient
+from psycopg_pool import PoolTimeout
 
+import deps
 from config import CONFIDENCE_THRESHOLD
 from documents import (
     HEADER_LABELS,
@@ -16,6 +18,21 @@ def test_ping(client: TestClient):
     response = client.get("/ping")
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
+
+
+def test_the_api_answers_503_while_the_database_is_unavailable(
+    client: TestClient, monkeypatch
+):
+    def unavailable(*args, **kwargs):
+        raise PoolTimeout("couldn't get a connection")
+
+    monkeypatch.setattr(deps.pool, "connection", unavailable)
+
+    response = client.get("/documents")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Сервис временно недоступен, повторите позже"}
+    assert int(response.headers["Retry-After"]) > 0
 
 
 def test_meta_describes_settings_and_document_fields(client: TestClient):
