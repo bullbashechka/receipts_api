@@ -39,6 +39,7 @@ from db import (
     finish_processing,
     release_for_retry,
     save_audit,
+    save_result_notification,
     touch_documents,
 )
 from deps import (
@@ -129,32 +130,38 @@ def _finish(
             recognized=recognized,
         )
 
-        if written and failure:
-            save_audit(
-                conn=conn,
-                owner_id=user_id,
-                action="processing_failed",
-                document_id=document_id,
-                actor="system",
-                details={"reason": failure},
-            )
-        elif written:
-            save_audit(
-                conn=conn,
-                owner_id=user_id,
-                action="recognized",
-                document_id=document_id,
-                actor="system",
-                details={**(details or {}), "run_number": claimed.run_number},
-            )
-            # Выбранный человеком тип сохраняется: у документа с типом проверки считаются.
-            recheck_after_recognition(
-                conn=conn, document_id=document_id, user_id=user_id
-            )
-        else:
+        if not written:
             exists = conn.execute(
                 "SELECT 1 FROM documents WHERE id = %s", (document_id,)
             ).fetchone()
+        else:
+            if failure:
+                save_audit(
+                    conn=conn,
+                    owner_id=user_id,
+                    action="processing_failed",
+                    document_id=document_id,
+                    actor="system",
+                    details={"reason": failure},
+                )
+            else:
+                save_audit(
+                    conn=conn,
+                    owner_id=user_id,
+                    action="recognized",
+                    document_id=document_id,
+                    actor="system",
+                    details={**(details or {}), "run_number": claimed.run_number},
+                )
+                # Выбранный человеком тип сохраняется: у документа с типом проверки
+                # считаются.
+                recheck_after_recognition(
+                    conn=conn, document_id=document_id, user_id=user_id
+                )
+            # Уведомление появляется в той же транзакции, что и новый статус.
+            save_result_notification(
+                conn, document_id, "failed" if failure else "recognized"
+            )
 
     if written:
         logger.info(

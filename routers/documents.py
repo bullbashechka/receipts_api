@@ -19,6 +19,7 @@ from config import APP_TZ
 from db import (
     RegistryFilter,
     apply_patch,
+    cancel_document_notifications,
     change_type,
     delete_document,
     fetch_audit,
@@ -468,6 +469,7 @@ def remove_document(
             raise RuntimeError("документ исчез под блокировкой")
 
         delete_document(conn=conn, document_id=document_id, user_id=user_id)
+        cancel_document_notifications(conn, document_id)
 
         save_audit(
             conn=conn,

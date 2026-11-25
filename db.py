@@ -2058,3 +2058,38 @@ def mark_album_replied(conn: psycopg.Connection, update_ids: list[int]) -> None:
         """,
         (update_ids,),
     )
+
+
+def save_result_notification(
+    conn: psycopg.Connection, document_id: int, kind: str
+) -> None:
+    """Сводка о результате распознавания в той же транзакции, что и смена статуса
+    (PRD §7.2). Только после первого распознавания (после «Распознать заново» и смены типа
+    в вебе сводки нет) и только для документа из Telegram, пока у владельца есть привязка.
+    Чат не записывается: он берётся из привязки в момент отправки."""
+    conn.execute(
+        """
+        INSERT INTO notifications_outbox (user_id, document_id, event_key, kind)
+        SELECT d.user_id, d.id, 'result', %s
+        FROM documents d
+        JOIN telegram_links l ON l.user_id = d.user_id
+        WHERE d.id = %s AND d.source = 'telegram' AND d.run_number = 1
+          AND NOT EXISTS (
+              SELECT 1 FROM document_audit a
+              WHERE a.document_id = d.id AND a.action = 'type_changed'
+          )
+        ON CONFLICT (document_id, event_key) DO NOTHING
+        """,
+        (kind, document_id),
+    )
+
+
+def cancel_document_notifications(conn: psycopg.Connection, document_id: int) -> None:
+    """Неотправленные уведомления удалённого документа отменяются."""
+    conn.execute(
+        """
+        UPDATE notifications_outbox SET status = 'cancelled', finished_at = now()
+        WHERE document_id = %s AND status = 'pending'
+        """,
+        (document_id,),
+    )
