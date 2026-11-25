@@ -216,6 +216,11 @@ def test_a_blank_page_read_by_tesseract_is_a_processing_error(
 # --- повторы, автомат защиты, бюджет времени (настоящий клиент luna6) ---
 
 
+@pytest.mark.scenario(
+    "luna6 дважды отвечает 503, затем успешно",
+    "Страница распознана luna6 за одну обработку",
+    prd="7.3",
+)
 def test_two_503_and_a_third_success_are_one_luna6_recognition(
     client: TestClient, sql, monkeypatch
 ):

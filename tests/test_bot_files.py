@@ -140,6 +140,11 @@ def test_the_same_file_again_gets_a_link_to_the_existing_document(
     assert reply.button_url is None
 
 
+@pytest.mark.scenario(
+    "Обрыв при скачивании файла из Telegram",
+    "Вторая попытка удаётся, документ создан один раз",
+    prd="7.3",
+)
 def test_a_download_broken_once_still_gives_one_document(
     fake_telegram, telegram_bot, sql
 ):
@@ -180,6 +185,11 @@ def test_unavailable_storage_asks_to_send_again_later(
     ]
 
 
+@pytest.mark.scenario(
+    "Обновление Telegram доставлено дважды",
+    "Создаётся один документ и один ответ",
+    prd="7.6",
+)
 def test_an_update_delivered_twice_creates_one_document(
     fake_telegram, telegram_bot, sql
 ):
@@ -229,6 +239,11 @@ def test_the_accepted_reply_survives_a_telegram_outage(
     ) == [("pending", ACCEPTED)]
 
 
+@pytest.mark.scenario(
+    "Бот: лимит загрузок исчерпан",
+    "Бот называет время ожидания и не скачивает файл",
+    prd="7.10",
+)
 def test_an_exhausted_upload_limit_is_told_without_downloading_the_file(
     client: TestClient, fake_telegram, telegram_bot, sql, monkeypatch
 ):
@@ -249,6 +264,11 @@ def test_an_exhausted_upload_limit_is_told_without_downloading_the_file(
     assert [row[0] for row in documents(sql)] == [1]
 
 
+@pytest.mark.scenario(
+    "Бот: в обработке уже 200 документов",
+    "Бот отвечает отказом и не скачивает файл",
+    prd="7.10",
+)
 def test_a_full_queue_is_told_without_downloading_the_file(
     client: TestClient, fake_telegram, telegram_bot, sql
 ):

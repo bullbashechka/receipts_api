@@ -37,6 +37,11 @@ def assert_refused(response, text: str, window: int) -> None:
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Вход: подбор пароля",
+    "Не больше 5 неудач в минуту на почту и адрес и 20 попыток на адрес",
+    prd="7.10",
+)
 def test_the_sixth_failed_login_in_a_minute_is_refused(
     client: TestClient, create_user_and_return_login
 ):
@@ -51,6 +56,11 @@ def test_the_sixth_failed_login_in_a_minute_is_refused(
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Вход: подбор пароля",
+    "Не больше 5 неудач в минуту на почту и адрес и 20 попыток на адрес",
+    prd="7.10",
+)
 def test_a_blocked_login_refuses_even_the_right_password(
     client: TestClient, create_user_and_return_login
 ):
@@ -62,6 +72,11 @@ def test_a_blocked_login_refuses_even_the_right_password(
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Вход: подбор пароля",
+    "Не больше 5 неудач в минуту на почту и адрес и 20 попыток на адрес",
+    prd="7.10",
+)
 def test_successful_logins_do_not_spend_the_pair_limit(
     client: TestClient, create_user_and_return_login
 ):
@@ -77,6 +92,11 @@ def test_successful_logins_do_not_spend_the_pair_limit(
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Вход: подбор пароля",
+    "Не больше 5 неудач в минуту на почту и адрес и 20 попыток на адрес",
+    prd="7.10",
+)
 def test_a_block_for_one_address_and_email_leaves_the_others_alone(
     client: TestClient, create_user_and_return_login
 ):
@@ -91,6 +111,11 @@ def test_a_block_for_one_address_and_email_leaves_the_others_alone(
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Вход: подбор пароля",
+    "Не больше 5 неудач в минуту на почту и адрес и 20 попыток на адрес",
+    prd="7.10",
+)
 def test_one_address_gets_twenty_login_attempts_a_minute(client: TestClient):
     for number in range(20):
         assert login(client, email=f"guess{number}@mail.com").status_code == 401
@@ -101,6 +126,11 @@ def test_one_address_gets_twenty_login_attempts_a_minute(client: TestClient):
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Redis недоступен: лимиты не применяются",
+    "Вход работает, событие пишется в лог",
+    prd="7.10",
+)
 def test_without_redis_logins_are_not_limited_and_it_is_logged(
     client: TestClient, redis_down, caplog
 ):
@@ -123,6 +153,11 @@ def guess(client: TestClient, number: int, forwarded: str):
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Адрес клиента",
+    "X-Forwarded-For учитывается только от доверенного прокси",
+    prd="7.10",
+)
 def test_a_forwarded_address_from_a_stranger_is_ignored(client: TestClient):
     for number in range(20):
         assert guess(client, number, f"203.0.113.{number}").status_code == 401
@@ -131,6 +166,11 @@ def test_a_forwarded_address_from_a_stranger_is_ignored(client: TestClient):
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Адрес клиента",
+    "X-Forwarded-For учитывается только от доверенного прокси",
+    prd="7.10",
+)
 def test_a_trusted_proxy_passes_the_real_address(client: TestClient, monkeypatch):
     monkeypatch.setattr(
         limits, "TRUSTED_PROXIES", (ipaddress.ip_network("10.0.0.0/8"),)
@@ -151,6 +191,11 @@ def test_a_trusted_proxy_passes_the_real_address(client: TestClient, monkeypatch
 
 
 @pytest.mark.no_auth
+@pytest.mark.scenario(
+    "Регистрация",
+    "Не больше 10 в час на адрес",
+    prd="7.10",
+)
 def test_one_address_gets_ten_registrations_an_hour(client: TestClient):
     for number in range(10):
         response = client.post(
@@ -193,6 +238,11 @@ def small_upload_limit(monkeypatch) -> None:
     monkeypatch.setattr(limits, "UPLOADS", replace(limits.UPLOADS, max=2))
 
 
+@pytest.mark.scenario(
+    "100 файлов в час на веб и бота вместе",
+    "101-й файл отклоняется: 60 пришли через веб, 41 через бот",
+    prd="7.10",
+)
 def test_the_hourly_upload_limit_is_shared_by_the_web_and_the_bot(
     client: TestClient, fake_telegram, sql
 ):
@@ -217,6 +267,11 @@ def test_the_hourly_upload_limit_is_shared_by_the_web_and_the_bot(
     assert item["retry_after"] == int(response.headers["Retry-After"])
 
 
+@pytest.mark.scenario(
+    "Лимит загрузок расходуют только принятые файлы",
+    "Дубликаты, отклонённые и не записанные в хранилище не считаются",
+    prd="7.10",
+)
 def test_a_batch_over_the_limit_takes_what_fits(client: TestClient, small_upload_limit):
     response = upload(client, jpeg(70), jpeg(71), jpeg(72))
 
@@ -226,6 +281,11 @@ def test_a_batch_over_the_limit_takes_what_fits(client: TestClient, small_upload
     assert response.json()[2]["retry_after"] > 0
 
 
+@pytest.mark.scenario(
+    "Лимит загрузок расходуют только принятые файлы",
+    "Дубликаты, отклонённые и не записанные в хранилище не считаются",
+    prd="7.10",
+)
 def test_duplicates_and_refused_files_do_not_spend_the_upload_limit(
     client: TestClient, small_upload_limit
 ):
@@ -241,6 +301,11 @@ def test_duplicates_and_refused_files_do_not_spend_the_upload_limit(
     assert outcomes(upload(client, first)) == ["duplicate"]
 
 
+@pytest.mark.scenario(
+    "Лимит загрузок расходуют только принятые файлы",
+    "Дубликаты, отклонённые и не записанные в хранилище не считаются",
+    prd="7.10",
+)
 def test_a_file_the_storage_did_not_take_does_not_spend_the_upload_limit(
     client: TestClient, small_upload_limit, monkeypatch
 ):
@@ -279,6 +344,11 @@ def waiting(client: TestClient, sql):
     return _insert
 
 
+@pytest.mark.scenario(
+    "Не больше 200 документов в обработке",
+    "Загрузка и повторное распознавание отказывают, предел действует без Redis",
+    prd="7.10",
+)
 def test_two_hundred_documents_in_progress_stop_the_upload(client: TestClient, waiting):
     waiting(198)
     waiting(1, status="processing")
@@ -292,6 +362,11 @@ def test_two_hundred_documents_in_progress_stop_the_upload(client: TestClient, w
     assert (item["error"], item["retry_after"]) == (IN_PROGRESS_TEXT, 60)
 
 
+@pytest.mark.scenario(
+    "Не больше 200 документов в обработке",
+    "Загрузка и повторное распознавание отказывают, предел действует без Redis",
+    prd="7.10",
+)
 def test_documents_of_other_users_and_finished_ones_take_no_room(
     client: TestClient, waiting, create_user_and_return_auth
 ):
@@ -302,6 +377,11 @@ def test_documents_of_other_users_and_finished_ones_take_no_room(
     assert outcomes(upload(client, jpeg(70))) == ["created"]
 
 
+@pytest.mark.scenario(
+    "Не больше 200 документов в обработке",
+    "Загрузка и повторное распознавание отказывают, предел действует без Redis",
+    prd="7.10",
+)
 def test_a_full_queue_refuses_reprocessing_and_a_rereading_type_change(
     client: TestClient, waiting, insert_document, sql, redis_down
 ):
@@ -329,6 +409,11 @@ def test_a_full_queue_refuses_reprocessing_and_a_rereading_type_change(
     ) == [("needs_review", "receipt", 1)]
 
 
+@pytest.mark.scenario(
+    "Не больше 200 документов в обработке",
+    "Загрузка и повторное распознавание отказывают, предел действует без Redis",
+    prd="7.10",
+)
 def test_a_type_change_that_needs_no_recognition_works_with_a_full_queue(
     client: TestClient, waiting, insert_document
 ):
@@ -380,6 +465,11 @@ def small_reprocess_limit(monkeypatch, size: int) -> None:
     monkeypatch.setattr(limits, "REPROCESS", replace(limits.REPROCESS, max=size))
 
 
+@pytest.mark.scenario(
+    "Повторное распознавание",
+    "Не больше 30 действий в час, массовое действие считается за одно",
+    prd="7.10",
+)
 def test_the_thirty_first_reprocessing_in_an_hour_is_refused(
     client: TestClient, recognized, sql
 ):
@@ -395,6 +485,11 @@ def test_the_thirty_first_reprocessing_in_an_hour_is_refused(
     ]
 
 
+@pytest.mark.scenario(
+    "Повторное распознавание",
+    "Не больше 30 действий в час, массовое действие считается за одно",
+    prd="7.10",
+)
 def test_only_a_type_change_that_rereads_the_text_spends_the_reprocessing_limit(
     client: TestClient, recognized, sql, monkeypatch
 ):
@@ -414,6 +509,11 @@ def test_only_a_type_change_that_rereads_the_text_spends_the_reprocessing_limit(
     ]
 
 
+@pytest.mark.scenario(
+    "Повторное распознавание",
+    "Не больше 30 действий в час, массовое действие считается за одно",
+    prd="7.10",
+)
 def test_reprocessing_all_degraded_documents_spends_one_action(
     client: TestClient, degraded, recognized, monkeypatch
 ):
@@ -429,6 +529,11 @@ def test_reprocessing_all_degraded_documents_spends_one_action(
     assert act(client, recognized(), "reprocess").status_code == 429
 
 
+@pytest.mark.scenario(
+    "Повторное распознавание",
+    "Не больше 30 действий в час, массовое действие считается за одно",
+    prd="7.10",
+)
 def test_reprocessing_all_degraded_documents_sends_the_oldest_that_fit(
     client: TestClient, degraded, waiting
 ):
@@ -443,6 +548,11 @@ def test_reprocessing_all_degraded_documents_sends_the_oldest_that_fit(
     assert refused.json()["detail"] == IN_PROGRESS_TEXT
 
 
+@pytest.mark.scenario(
+    "Повторное распознавание",
+    "Не больше 30 действий в час, массовое действие считается за одно",
+    prd="7.10",
+)
 def test_reprocessing_all_degraded_documents_respects_the_limit(
     client: TestClient, degraded, recognized, sql, monkeypatch
 ):

@@ -115,6 +115,11 @@ def test_a_code_that_no_longer_works_is_refused(
     assert fake_telegram.texts() == [INVALID_LINK_TEXT]
 
 
+@pytest.mark.scenario(
+    "Подбор кода привязки в боте",
+    "После 10 неверных кодов за час не принимается и верный",
+    prd="7.10",
+)
 def test_ten_bad_codes_an_hour_block_even_a_good_one(
     client: TestClient, fake_telegram, telegram_bot, clock, sql
 ):
@@ -135,6 +140,11 @@ def test_ten_bad_codes_an_hour_block_even_a_good_one(
     assert sql("SELECT count(*) FROM telegram_link_codes") == [(1,)]
 
 
+@pytest.mark.scenario(
+    "Подбор кода привязки в боте",
+    "После 10 неверных кодов за час не принимается и верный",
+    prd="7.10",
+)
 def test_good_codes_do_not_count_as_bad_ones(
     client: TestClient, fake_telegram, telegram_bot
 ):
@@ -187,6 +197,11 @@ def test_linking_another_telegram_replaces_the_old_one_and_tells_the_old_chat(
     ]
 
 
+@pytest.mark.scenario(
+    "Код привязки использован дважды одновременно",
+    "Привязка происходит один раз",
+    prd="7.6",
+)
 def test_one_code_links_only_once_even_at_the_same_moment(
     client: TestClient, fake_telegram, sql
 ):

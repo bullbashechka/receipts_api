@@ -69,6 +69,11 @@ def test_a_new_code_replaces_the_previous_one(client: TestClient, sql):
     assert rows == [(hashlib.sha256(second.encode()).hexdigest(),)]
 
 
+@pytest.mark.scenario(
+    "Коды привязки Telegram",
+    "Не больше 10 в час на пользователя",
+    prd="7.10",
+)
 def test_the_eleventh_link_code_in_an_hour_is_refused(client: TestClient):
     for _ in range(10):
         assert client.post("/telegram/link-code").status_code == 200

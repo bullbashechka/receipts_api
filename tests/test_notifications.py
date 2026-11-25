@@ -124,6 +124,11 @@ def test_actions_in_the_web_app_never_add_a_summary(
     assert outbox(sql) == before
 
 
+@pytest.mark.scenario(
+    "Один прогон распознавания завершён дважды",
+    "Второго уведомления нет",
+    prd="7.6",
+)
 def test_finishing_the_same_run_twice_does_not_notify_twice(
     fake_telegram, telegram_bot, sql
 ):
@@ -428,6 +433,11 @@ def test_the_summary_follows_the_account_to_a_new_chat(
     assert [m.chat_id for m in fake_telegram.sent] == [600]
 
 
+@pytest.mark.scenario(
+    "Telegram не принимает уведомление",
+    "Паузы между попытками растут до 10 минут",
+    prd="7.3",
+)
 def test_failures_are_retried_with_growing_pauses_up_to_ten_minutes(
     fake_telegram, recognized, sql
 ):
@@ -464,6 +474,11 @@ def test_a_429_waits_at_least_the_retry_after(fake_telegram, recognized, sql):
     ],
     ids=["blocked", "no chat"],
 )
+@pytest.mark.scenario(
+    "Пользователь заблокировал бота",
+    "Уведомление не отправляется повторно",
+    prd="7.2",
+)
 def test_a_chat_that_cannot_be_reached_is_not_retried(
     fake_telegram, recognized, sql, status, description
 ):
@@ -499,6 +514,11 @@ def test_after_72_hours_the_notification_expires_unsent(fake_telegram, recognize
     assert delivery_log(sql) == [(document_id, "system", "expired")]
 
 
+@pytest.mark.scenario(
+    "Автомат защиты Telegram открыт",
+    "Отправка откладывается без расхода попыток",
+    prd="7.4",
+)
 def test_an_open_circuit_breaker_postpones_without_spending_attempts(
     fake_telegram, recognized, sql, monkeypatch
 ):

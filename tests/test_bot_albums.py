@@ -173,6 +173,11 @@ def test_a_pending_album_does_not_make_the_bot_spin(
     assert pauses == [bot.ALBUM_PAUSE, bot.ALBUM_PAUSE]
 
 
+@pytest.mark.scenario(
+    "Бот перезапущен, пока собирал альбом",
+    "Ни один файл не потерян и не задвоен",
+    prd="7.2",
+)
 def test_a_restart_while_collecting_loses_and_doubles_nothing(
     fake_telegram, telegram_bot, clock, sql
 ):
@@ -185,6 +190,11 @@ def test_a_restart_while_collecting_loses_and_doubles_nothing(
     assert fake_telegram.texts() == [FOUR_ACCEPTED]
 
 
+@pytest.mark.scenario(
+    "Бот перезапущен в середине альбома",
+    "Без дублей документов и ответов",
+    prd="7.2",
+)
 def test_a_restart_in_the_middle_of_an_album_doubles_nothing(
     fake_telegram, telegram_bot, clock, sql, monkeypatch
 ):
@@ -282,6 +292,11 @@ def test_an_unlinked_album_gets_one_instruction_and_downloads_nothing(
     assert document_count(sql) == 0
 
 
+@pytest.mark.scenario(
+    "Бот: альбом не помещается в лимит загрузок",
+    "Лишние файлы перечислены в общем ответе",
+    prd="7.10",
+)
 def test_album_files_over_the_upload_limit_are_listed_in_the_one_reply(
     fake_telegram, telegram_bot, clock, sql, monkeypatch
 ):

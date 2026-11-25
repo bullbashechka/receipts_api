@@ -173,6 +173,11 @@ def test_truncated_picture_ends_in_processing_error_with_a_reason(
 # --- один раз, даже если задание доставлено дважды ---
 
 
+@pytest.mark.scenario(
+    "Задание очереди доставлено дважды",
+    "Документ обрабатывается один раз",
+    prd="7.6",
+)
 def test_the_same_job_delivered_twice_is_processed_once(client: TestClient, sql):
     document_id = upload(client, "check.jpg", jpeg())
     job_queue.enqueue(document_id)  # второй экземпляр того же задания
