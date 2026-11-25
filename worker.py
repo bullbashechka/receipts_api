@@ -38,6 +38,7 @@ from db import (
     RecognizedDocument,
     claim_document,
     finish_processing,
+    lock_user_recognition_results,
     release_for_retry,
     save_audit,
     save_result_notification,
@@ -59,7 +60,7 @@ from logging_setup import (
     setup_logging,
     start_log_context,
 )
-from review import recheck_after_recognition
+from review import recheck_after_recognition, recheck_dependents
 from storage import ObjectNotFoundError, StorageUnavailableError, document_prefix
 from tesseract import TesseractUnavailableError
 
@@ -122,6 +123,7 @@ def _finish(
     document_id, user_id = claimed.id, claimed.user_id
 
     with pool.connection() as conn:
+        lock_user_recognition_results(conn, user_id)
         written = finish_processing(
             conn,
             document_id,
@@ -159,6 +161,8 @@ def _finish(
                 recheck_after_recognition(
                     conn=conn, document_id=document_id, user_id=user_id
                 )
+                # Более поздняя копия могла закончить раньше и не найти этот документ.
+                recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
             # Уведомление появляется в той же транзакции, что и новый статус.
             save_result_notification(
                 conn, document_id, "failed" if failure else "recognized"
