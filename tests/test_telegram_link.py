@@ -69,6 +69,19 @@ def test_a_new_code_replaces_the_previous_one(client: TestClient, sql):
     assert rows == [(hashlib.sha256(second.encode()).hexdigest(),)]
 
 
+def test_the_eleventh_link_code_in_an_hour_is_refused(client: TestClient):
+    for _ in range(10):
+        assert client.post("/telegram/link-code").status_code == 200
+
+    response = client.post("/telegram/link-code")
+
+    assert response.status_code == 429
+    assert (
+        response.json()["detail"] == "Слишком много запросов, повторите через 60 минут"
+    )
+    assert 3500 < int(response.headers["Retry-After"]) <= 3600
+
+
 def test_without_a_bot_there_is_no_code_and_meta_says_so(
     client: TestClient, bot_not_configured, sql
 ):

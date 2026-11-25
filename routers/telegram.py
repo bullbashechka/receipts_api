@@ -7,6 +7,7 @@ import segno
 from fastapi import APIRouter, Depends, HTTPException
 
 import deps
+import limits
 import linking
 from config import TELEGRAM_BOT_USERNAME
 from db import fetch_telegram_link
@@ -25,6 +26,7 @@ def _qr_data_uri(text: str) -> str:
     "/telegram/link-code",
     responses={
         401: {"description": "пользователь не найден"},
+        429: {"description": "слишком много кодов привязки"},
         503: {"description": "Telegram-бот не настроен"},
     },
 )
@@ -33,6 +35,8 @@ def create_link_code(
 ) -> TelegramLinkCodeOut:
     if not deps.telegram_enabled():
         raise HTTPException(status_code=503, detail="Telegram-бот не настроен")
+
+    limits.take(limits.LINK_CODE, user_id)
 
     try:
         with pool.connection() as conn:
