@@ -1,9 +1,10 @@
 // Экран «Загрузка» (задача 5.3, PRD §6.1): зона перетаскивания, очередь файлов, ручной ввод.
 
 import { h, replaceContent } from "../dom.js";
-import { formatFileSize, plural } from "../format.js";
+import { formatClockUp, formatFileSize, plural } from "../format.js";
 import { icon } from "../icons.js";
-import { addFiles, clearFinished, getItems, retry, subscribe } from "../upload.js";
+import { getMeta } from "../meta.js";
+import { addFiles, clearFinished, getItems, isPending, remove, retry, subscribe } from "../upload.js";
 
 const ACCEPT = ".jpg,.jpeg,.png,.heic,.heif,.pdf,image/jpeg,image/png,image/heic,image/heif,application/pdf";
 const HINT_REPROCESS = "Документ в ошибке обработки: откройте его и нажмите «Распознать заново»";
@@ -16,6 +17,11 @@ function resultCell(item) {
   switch (item.status) {
     case "queued":
       return [h("span", { class: "ui-caption" }, "В очереди")];
+    case "waiting":
+      return [
+        h("span", { class: "ui-badge" }, "Ждёт"),
+        h("button", { class: "ui-btn ui-btn-sm ui-btn-ghost", type: "button", onclick: () => remove(item.id) }, "Убрать"),
+      ];
     case "sending":
       return [h("span", { class: "ui-num ui-muted", dataset: { role: "percent" } }, `${Math.round(item.progress * 100)}%`)];
     case "done": {
@@ -43,6 +49,9 @@ function resultCell(item) {
 }
 
 function hintOf(item) {
+  if (item.status === "waiting") {
+    return `${item.error}. Продолжу в ${formatClockUp(item.resumeAt, getMeta().timezone)}`;
+  }
   const result = item.result;
   return item.status === "done" && result.result === "duplicate" && result.document_status === "failed"
     ? HINT_REPROCESS
@@ -120,7 +129,7 @@ export function mount({ container, shell }) {
 
   function refreshSummary() {
     const items = getItems();
-    const finished = items.filter((item) => item.status !== "queued" && item.status !== "sending").length;
+    const finished = items.filter((item) => !isPending(item)).length;
     summary.textContent = items.length
       ? `Обработано ${finished} из ${items.length} · распознавание идёт в фоне, результат появится в реестре`
       : "Распознавание идёт в фоне, результат появится в реестре";

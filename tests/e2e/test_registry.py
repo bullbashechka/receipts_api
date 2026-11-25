@@ -272,6 +272,30 @@ def test_degraded_documents_can_be_reprocessed_in_one_action(
     ).to_have_count(0)
 
 
+def test_a_partly_sent_bulk_reprocessing_says_how_many_are_left(
+    signed_in_page: Page, insert_document, sql
+):
+    document_id = insert_document(
+        status="needs_review", file_format="jpg", file_name="a.jpg", type="receipt"
+    )
+    sql("UPDATE documents SET ocr_engine = 'tesseract' WHERE id = %s", (document_id,))
+    signed_in_page.route(
+        re.compile(r".*/documents/reprocess-degraded$"),
+        lambda route: route.fulfill(
+            json={"count": 150, "total": 230, "document_ids": []}
+        ),
+    )
+    open_registry(signed_in_page)
+
+    signed_in_page.get_by_role(
+        "button", name=re.compile("^Распознать заново все")
+    ).click()
+
+    signed_in_page.get_by_text(
+        "Отправлено 150 из 230. Остальные отправьте, когда эти распознаются"
+    ).wait_for()
+
+
 def test_empty_registry_invites_to_upload(signed_in_page: Page):
     open_registry(signed_in_page)
 

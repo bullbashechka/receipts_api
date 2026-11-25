@@ -4,19 +4,33 @@
 // Каждый файл уходит отдельным запросом, по три одновременно: так прогресс честный по каждому
 // файлу, а ограничения «20 файлов за запрос» интерфейс не знает. Прогресс отправки даёт только
 // XMLHttpRequest, у fetch его нет.
+//
+// Отказ по лимиту (PRD §7.10) не отклоняет файлы: очередь ждёт указанное сервером время и
+// продолжает сама. Пока она ждёт, ничего не передаётся.
 
 import { api } from "./api.js";
 import { getMeta } from "./meta.js";
+import { onSessionEnd } from "./session.js";
 
 const CONCURRENCY = 3;
+// Как часто проверять, не открылся ли лимит: после сна компьютера таймер на весь срок опоздал бы.
+const CHECK_EVERY_MS = 15_000;
+const DEFAULT_WAIT_SECONDS = 60;
 const STORAGE_ERROR = "Хранилище временно недоступно";
+const PENDING = new Set(["queued", "waiting", "sending"]);
 
-/** Элемент очереди: { id, file, status, progress, result, error }.
- *  status: queued | sending | done | rejected | failed (failed можно повторить). */
+/** Элемент очереди: { id, file, status, progress, result, error, resumeAt }.
+ *  status: queued | waiting | sending | done | rejected | failed (failed можно повторить).
+ *  waiting: сервер отказал по лимиту (error), файл уйдёт сам после resumeAt. */
 const items = [];
 const listeners = new Set();
 let nextId = 1;
 let active = 0;
+/** Ожидание открытия лимита: { until, reason } или null. */
+let pause = null;
+let timer = null;
+// После паузы сначала идёт один файл: если лимит ещё закрыт, незачем передавать три.
+let probing = false;
 
 export function getItems() {
   return items;
@@ -32,8 +46,13 @@ function emit(item, kind) {
   for (const listener of listeners) listener(item, kind);
 }
 
+/** Файл ещё не получил итога: в очереди, ждёт лимита или передаётся. */
+export function isPending(item) {
+  return PENDING.has(item.status);
+}
+
 export function hasActiveUploads() {
-  return items.some((item) => item.status === "queued" || item.status === "sending");
+  return items.some(isPending);
 }
 
 // Закрытие вкладки во время передачи: браузер спрашивает подтверждение.
@@ -68,16 +87,74 @@ export function retry(id) {
   pump();
 }
 
-/** Убирает из списка всё, что уже не передаётся. */
+/** Убирает из очереди файл, который ждёт лимита. */
+export function remove(id) {
+  const index = items.findIndex((item) => item.id === id && item.status === "waiting");
+  if (index < 0) return;
+  items.splice(index, 1);
+  emit(null, "cleared");
+}
+
+/** Убирает из списка всё, что уже получило итог. */
 export function clearFinished() {
   for (let index = items.length - 1; index >= 0; index -= 1) {
-    if (items[index].status !== "queued" && items[index].status !== "sending") items.splice(index, 1);
+    if (!isPending(items[index])) items.splice(index, 1);
   }
   emit(null, "cleared");
 }
 
+function holdQueued() {
+  for (const item of items) {
+    const held = item.status === "waiting" && item.resumeAt === pause.until;
+    if (held || (item.status !== "queued" && item.status !== "waiting")) continue;
+    item.status = "waiting";
+    item.error = pause.reason;
+    item.resumeAt = pause.until;
+    item.progress = 0;
+    emit(item, "changed");
+  }
+}
+
+function pauseFor(seconds, reason) {
+  const until = Date.now() + seconds * 1000;
+  if (pause === null || until > pause.until) pause = { until, reason };
+  if (timer === null) wake();
+}
+
+function wake() {
+  const left = pause.until - Date.now();
+  if (left > 0) {
+    timer = setTimeout(wake, Math.min(left, CHECK_EVERY_MS));
+    return;
+  }
+  timer = null;
+  pause = null;
+  probing = true;
+  for (const item of items) {
+    if (item.status !== "waiting") continue;
+    item.status = "queued";
+    item.error = null;
+    emit(item, "changed");
+  }
+  pump();
+}
+
+// Вышли из аккаунта: файлы из этой очереди не должны уйти под следующим входом.
+onSessionEnd(() => {
+  clearTimeout(timer);
+  timer = null;
+  pause = null;
+  probing = false;
+  items.splice(0);
+  emit(null, "cleared");
+});
+
 function pump() {
-  while (active < CONCURRENCY) {
+  if (pause !== null) {
+    holdQueued();
+    return;
+  }
+  while (active < (probing ? 1 : CONCURRENCY)) {
     const next = items.find((item) => item.status === "queued");
     if (!next) return;
     transfer(next);
@@ -94,7 +171,12 @@ function xhrUpload(item, token) {
       item.progress = event.loaded / event.total;
       emit(item, "progress");
     };
-    request.onload = () => resolve({ status: request.status, text: request.responseText });
+    request.onload = () =>
+      resolve({
+        status: request.status,
+        text: request.responseText,
+        retryAfter: Number(request.getResponseHeader("Retry-After")) || null,
+      });
     request.onerror = () => resolve({ status: 0, text: "" });
     request.onabort = () => resolve({ status: 0, text: "" });
     const form = new FormData();
@@ -111,9 +193,19 @@ function parse(text) {
   }
 }
 
-function apply(item, { status, text }) {
+function apply(item, { status, text, retryAfter }) {
   const body = parse(text);
   const result = Array.isArray(body) ? body[0] : null;
+
+  // Файла уже нет в очереди: пока он передавался, из аккаунта вышли.
+  if (!items.includes(item)) return;
+
+  const wait = result?.retry_after ?? (status === 429 ? (retryAfter ?? DEFAULT_WAIT_SECONDS) : null);
+  if (wait) {
+    item.status = "queued";
+    pauseFor(wait, result?.error ?? body?.detail ?? "Слишком много запросов");
+    return;
+  }
 
   if (status === 202 && result) {
     item.result = result;
@@ -135,7 +227,7 @@ function apply(item, { status, text }) {
     item.error = "Файл слишком большой";
   } else {
     const detail = typeof body?.detail === "string" ? body.detail : Array.isArray(body?.detail) ? body.detail[0]?.msg : null;
-    item.status = status === 429 || status >= 500 ? "failed" : "rejected";
+    item.status = status >= 500 ? "failed" : "rejected";
     item.error = detail ?? `Ошибка загрузки (код ${status})`;
   }
 }
@@ -152,6 +244,7 @@ async function transfer(item) {
     item.error = error?.message ?? "Не удалось загрузить файл";
   } finally {
     active -= 1;
+    if (pause === null) probing = false;
     emit(item, "changed");
     pump();
   }

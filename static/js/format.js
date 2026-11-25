@@ -87,6 +87,13 @@ export function formatDateTime(value, timeZone) {
   return `${p.day}.${p.month}.${p.year} ${p.hour}:${p.minute}`;
 }
 
+/** «14:32» по часам системы для момента в миллисекундах, с округлением вверх до минуты:
+ *  обещание «продолжу в …» не опережает само действие. */
+export function formatClockUp(milliseconds, timeZone) {
+  const p = partsIn(timeZone, new Date(Math.ceil(milliseconds / 60_000) * 60_000));
+  return `${p.hour}:${p.minute}`;
+}
+
 /** Значение для поля datetime-local: «2026-11-14T18:32» по часам системы. */
 export function toDateTimeInput(value, timeZone) {
   if (!value) return "";

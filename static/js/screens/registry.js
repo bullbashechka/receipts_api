@@ -453,7 +453,11 @@ export function mount({ container, route, shell }) {
   async function reprocessDegraded() {
     try {
       const result = await api.post("/documents/reprocess-degraded");
-      showToast(`Отправлено на повторное распознавание: ${result.count}`);
+      showToast(
+        result.total > result.count
+          ? `Отправлено ${result.count} из ${result.total}. Остальные отправьте, когда эти распознаются`
+          : `Отправлено на повторное распознавание: ${result.count}`,
+      );
     } catch (error) {
       showToast(error instanceof ApiError ? error.message : "Не удалось отправить на распознавание");
     }

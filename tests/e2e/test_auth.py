@@ -2,7 +2,7 @@
 
 import re
 
-from playwright.sync_api import BrowserContext, Page
+from playwright.sync_api import BrowserContext, Page, expect
 
 from e2e.conftest import REFRESH_KEY
 
@@ -83,6 +83,23 @@ def test_login_with_wrong_password_shows_one_generic_error(page: Page, browser_u
 
     page.get_by_role("alert").get_by_text("Неверный email или пароль").wait_for()
     assert page.url.endswith("#/login")
+
+
+def test_too_many_login_attempts_say_when_to_try_again(page: Page, browser_user):
+    page.goto("/ui/")
+    page.get_by_label("Email").fill(browser_user["email"])
+    page.get_by_label("Пароль").fill("wrong-password")
+    button = page.get_by_role("button", name="Войти")
+    for _ in range(5):
+        with page.expect_response("**/auth/login"):
+            button.click()
+        expect(button).to_be_enabled()
+
+    button.click()
+
+    page.get_by_role("alert").get_by_text(
+        re.compile("Слишком много запросов, повторите через")
+    ).wait_for()
 
 
 def test_login_opens_registry_and_stores_the_session(page: Page, browser_user):

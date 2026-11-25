@@ -35,6 +35,7 @@ function messageOf(status, detail) {
   }
   if (Array.isArray(detail) && detail[0]?.msg) return validationText(detail[0]);
   if (status === 0) return "Нет связи с сервером";
+  if (status === 429) return "Слишком много запросов, попробуйте позже";
   if (status === 503) return "Сервис временно недоступен, попробуйте позже";
   return `Ошибка запроса (код ${status})`;
 }

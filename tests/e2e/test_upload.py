@@ -1,6 +1,8 @@
 """Экран «Загрузка» (задача 5.3, PRD §6.1): очередь файлов, прогресс, итоги, дубликаты."""
 
 import re
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from make_files import jpeg, pdf
 from playwright.sync_api import FilePayload, Page, expect
@@ -8,6 +10,7 @@ from playwright.sync_api import FilePayload, Page, expect
 from e2e.conftest import RequestGate
 
 UPLOAD_URL = re.compile(r".*/documents/upload$")
+WAITING = re.compile(r"Превышен лимит загрузок\. Продолжу в \d\d:\d\d")
 
 
 def open_upload(page: Page) -> None:
@@ -211,3 +214,99 @@ def test_leaving_the_tab_during_transfer_asks_for_confirmation(signed_in_page: P
         )
         is False
     )
+
+
+def refuse_first_upload(page: Page, retry_after: int) -> list[str]:
+    """Первый файл получает отказ по лимиту, остальные запросы идут на сервер.
+    Возвращает список отправленных запросов."""
+    sent: list[str] = []
+
+    def handle(route) -> None:
+        sent.append(route.request.url)
+        if len(sent) > 1:
+            route.continue_()
+            return
+        route.fulfill(
+            status=429,
+            headers={"Retry-After": str(retry_after)},
+            json=[
+                {
+                    "filename": "limited.jpg",
+                    "result": "rejected",
+                    "document_id": None,
+                    "document_status": None,
+                    "error": "Превышен лимит загрузок",
+                    "retry_after": retry_after,
+                }
+            ],
+        )
+
+    page.route(UPLOAD_URL, handle)
+    return sent
+
+
+def closing_asks(page: Page) -> bool:
+    return page.evaluate(
+        """() => {
+          const event = new Event('beforeunload', { cancelable: true });
+          window.dispatchEvent(event);
+          return event.defaultPrevented;
+        }"""
+    )
+
+
+def test_files_over_the_limit_wait_and_then_go_by_themselves(signed_in_page: Page, sql):
+    open_upload(signed_in_page)
+    sent = refuse_first_upload(signed_in_page, 3)
+
+    choose(signed_in_page, ("a.jpg", "image/jpeg", jpeg(color=(1, 2, 3))))
+    expect(row(signed_in_page, "a.jpg")).to_contain_text(WAITING)
+    # Добавленный во время ожидания файл тоже ждёт и не отправляется.
+    choose(signed_in_page, ("b.jpg", "image/jpeg", jpeg(color=(4, 5, 6))))
+    expect(row(signed_in_page, "b.jpg")).to_contain_text(WAITING)
+    signed_in_page.wait_for_timeout(500)
+    assert len(sent) == 1
+
+    row(signed_in_page, "a.jpg").get_by_text("Принят").wait_for()
+    row(signed_in_page, "b.jpg").get_by_text("Принят").wait_for()
+    assert sql("SELECT count(*) FROM documents")[0][0] == 2
+
+
+def test_a_waiting_file_keeps_the_tab_open_until_it_is_removed(
+    signed_in_page: Page, sql
+):
+    open_upload(signed_in_page)
+    refuse_first_upload(signed_in_page, 3600)
+
+    choose(signed_in_page, ("a.jpg", "image/jpeg", jpeg()))
+
+    note = row(signed_in_page, "a.jpg").get_by_text(WAITING)
+    # Время показано по часам системы, а не браузера (в тестах Нью-Йорк).
+    shown = re.search(r"(\d\d):(\d\d)", note.inner_text())
+    assert shown is not None
+    due = datetime.now(ZoneInfo("Asia/Almaty")) + timedelta(hours=1)
+    minutes = int(shown[1]) * 60 + int(shown[2])
+    assert (minutes - due.hour * 60 - due.minute + 1) % (24 * 60) <= 2
+    assert closing_asks(signed_in_page) is True
+
+    row(signed_in_page, "a.jpg").get_by_role("button", name="Убрать").click()
+
+    expect(row(signed_in_page, "a.jpg")).to_have_count(0)
+    assert closing_asks(signed_in_page) is False
+    assert sql("SELECT count(*) FROM documents")[0][0] == 0
+
+
+def test_logging_out_forgets_the_waiting_files(signed_in_page: Page, browser_user):
+    open_upload(signed_in_page)
+    refuse_first_upload(signed_in_page, 3600)
+    choose(signed_in_page, ("mine.jpg", "image/jpeg", jpeg()))
+    expect(row(signed_in_page, "mine.jpg")).to_contain_text(WAITING)
+
+    signed_in_page.get_by_role("button", name="Выйти").click()
+    signed_in_page.get_by_label("Email").fill(browser_user["email"])
+    signed_in_page.get_by_label("Пароль").fill(browser_user["password"])
+    signed_in_page.get_by_role("button", name="Войти").click()
+    signed_in_page.get_by_role("link", name="Загрузка").click()
+    signed_in_page.get_by_role("heading", name="Загрузка документов").wait_for()
+
+    expect(row(signed_in_page, "mine.jpg")).to_have_count(0)
