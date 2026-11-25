@@ -332,6 +332,8 @@ class Worker:
         while True:
             try:
                 maintenance.delete_expired_tokens()
+                maintenance.delete_expired_link_codes()
+                maintenance.delete_old_telegram_updates()
                 maintenance.delete_orphan_objects()
             except (
                 redis.RedisError,

@@ -2133,3 +2133,17 @@ def claim_due_notifications(
         (limit, lease_seconds),
     ).fetchall()
     return sorted((Notification(*row) for row in rows), key=lambda item: item.id)
+
+
+def delete_expired_telegram_codes(conn: psycopg.Connection) -> int:
+    return conn.execute(
+        "DELETE FROM telegram_link_codes WHERE expires_at < now()"
+    ).rowcount
+
+
+def delete_old_updates(conn: psycopg.Connection, days: int) -> int:
+    return conn.execute(
+        "DELETE FROM telegram_updates "
+        "WHERE processed_at < now() - make_interval(days => %s)",
+        (days,),
+    ).rowcount

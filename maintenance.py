@@ -12,6 +12,8 @@ from datetime import UTC, datetime, timedelta
 from db import (
     bump_stale_uploaded,
     delete_expired_refresh_tokens,
+    delete_expired_telegram_codes,
+    delete_old_updates,
     fetch_existing_document_ids,
     reset_stale_processing,
     try_task_lock,
@@ -30,11 +32,15 @@ UPLOADED_WAIT_MINUTES = 2
 PROCESSING_SILENCE_MINUTES = 10
 
 ORPHAN_AGE = timedelta(hours=24)
+# Обработанные обновления бота хранятся столько дней: Telegram не повторяет их дольше суток.
+TELEGRAM_UPDATES_DAYS = 7
 
 # Номера advisory-блокировок задач (произвольные, но разные).
 LOCK_REQUEUE = 730_001
 LOCK_TOKENS = 730_002
 LOCK_ORPHANS = 730_003
+LOCK_LINK_CODES = 730_004
+LOCK_UPDATES = 730_005
 
 _OBJECT_KEY = re.compile(r"(\d+)/(\d+)/")
 _ID_BATCH = 1000
@@ -70,6 +76,20 @@ def delete_expired_tokens() -> int:
         if not try_task_lock(conn, LOCK_TOKENS):
             return 0
         return delete_expired_refresh_tokens(conn)
+
+
+def delete_expired_link_codes() -> int:
+    with pool.connection() as conn:
+        if not try_task_lock(conn, LOCK_LINK_CODES):
+            return 0
+        return delete_expired_telegram_codes(conn)
+
+
+def delete_old_telegram_updates() -> int:
+    with pool.connection() as conn:
+        if not try_task_lock(conn, LOCK_UPDATES):
+            return 0
+        return delete_old_updates(conn, TELEGRAM_UPDATES_DAYS)
 
 
 def delete_orphan_objects(now: datetime | None = None) -> int:

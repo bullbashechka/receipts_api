@@ -182,3 +182,30 @@ def test_objects_that_do_not_look_like_ours_are_not_touched(client: TestClient):
     assert maintenance.delete_orphan_objects(now=later) == 0
 
     assert [item.key for item in storage.iter_objects()] == ["notes/readme.txt"]
+
+
+def test_expired_link_codes_are_deleted(client: TestClient, sql):
+    user_id = client.get("/me").json()["id"]
+    ((other,),) = sql(
+        "INSERT INTO users (email, password_hash) VALUES ('o@mail.com', 'x') "
+        "RETURNING id"
+    )
+    sql(
+        "INSERT INTO telegram_link_codes (code_hash, user_id, expires_at) VALUES "
+        "('expired', %s, now() - interval '1 second'), "
+        "('alive', %s, now() + interval '10 minutes')",
+        (user_id, other),
+    )
+
+    assert maintenance.delete_expired_link_codes() == 1
+    assert sql("SELECT code_hash FROM telegram_link_codes") == [("alive",)]
+
+
+def test_telegram_updates_older_than_a_week_are_deleted(sql):
+    sql(
+        "INSERT INTO telegram_updates (update_id, chat_id, processed_at) VALUES "
+        "(1, 1, now() - interval '8 days'), (2, 1, now() - interval '6 days')"
+    )
+
+    assert maintenance.delete_old_telegram_updates() == 1
+    assert sql("SELECT update_id FROM telegram_updates") == [(2,)]
