@@ -103,6 +103,51 @@ def test_recognition_settings_have_defaults_and_luna6_may_be_unset():
     assert result.returncode == 0, result.stderr
 
 
+def test_telegram_settings_have_defaults_and_the_bot_may_be_unconfigured():
+    result = import_config(
+        TELEGRAM_BOT_TOKEN="",
+        TELEGRAM_BOT_USERNAME="",
+        WEB_APP_BASE_URL="",
+        TELEGRAM_API_URL="",
+        METRICS_PORT="",
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_start_with_a_bot_token_but_without_the_bot_name_fails():
+    token = "123456:distinctive-bot-token"
+
+    result = import_config(TELEGRAM_BOT_TOKEN=token, TELEGRAM_BOT_USERNAME="")
+
+    assert result.returncode != 0
+    assert "TELEGRAM_BOT_USERNAME" in result.stderr
+    assert token not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TELEGRAM_BOT_TOKEN", "123456:broken token"),
+        ("TELEGRAM_BOT_USERNAME", "my bot"),
+        ("WEB_APP_BASE_URL", "ftp://receipts.example"),
+        ("TELEGRAM_API_URL", "not a url"),
+        ("METRICS_PORT", "abc"),
+        ("METRICS_PORT", "70000"),
+    ],
+    ids=lambda value: value,
+)
+def test_start_with_bad_telegram_settings_fails(name, value):
+    result = import_config(**{name: value})
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert "Traceback" not in result.stderr
+    if name == "TELEGRAM_BOT_TOKEN":
+        assert value not in result.stderr
+
+
 def parse_env_example() -> dict[str, str]:
     values = {}
     for line in (ROOT / ".env.example").read_text().splitlines():
