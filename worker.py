@@ -424,7 +424,7 @@ def wait_for_schema(timeout: float = 120.0) -> None:
             with pool.connection() as conn:
                 ready = conn.execute(
                     "SELECT 1 FROM information_schema.tables "
-                    "WHERE table_name = 'document_stage_results'"
+                    "WHERE table_name = 'notifications_outbox'"
                 ).fetchone()
             if ready is not None:
                 return
