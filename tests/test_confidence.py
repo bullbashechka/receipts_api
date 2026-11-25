@@ -51,6 +51,32 @@ def test_an_amount_that_is_not_in_the_text_is_doubtful(value, text):
     assert score(value, "money", pages(text)) == 0.6
 
 
+# luna6 пишет таблицу по ячейке на строку: перенос строки разделяет числа, а не разряды.
+TABLE_BY_CELLS = (
+    "шт\n3\n3\n468 000,00\n1 404 000,00\n150 428,57\nИтого\n6\n1 741 500,00"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("money", "468000.00"),
+        ("money", "1404000.00"),
+        ("money", "150428.57"),
+        ("money", "1741500.00"),
+        ("quantity", "6"),
+        ("quantity", "3"),
+    ],
+    ids=["price", "amount", "vat", "total", "total quantity", "quantity"],
+)
+def test_numbers_on_separate_lines_are_not_glued_together(kind, value):
+    assert score(value, kind, pages(TABLE_BY_CELLS)) == 0.95
+
+
+def test_spans_of_amounts_on_separate_lines_cover_each_cell():
+    assert fragments("money", "1404000.00", TABLE_BY_CELLS) == ["1 404 000,00"]
+
+
 @pytest.mark.parametrize(
     "text",
     [

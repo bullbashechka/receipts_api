@@ -134,20 +134,25 @@ def _filtered(prepared: _Prepared, keep: Callable[[str, str, str], bool]) -> _Pr
     return _Prepared("".join(chars), mask, origin)
 
 
+# Пробелы между разрядами числа. Перенос строки и табуляция сюда не входят: luna6 пишет
+# таблицу по ячейке на строку, и соседние ячейки («3», «468 000,00») склеились бы в одно число.
+_DIGIT_GAP = " \u00a0\u202f\u2009"
+
+
 def _squeeze_digit_gaps(prepared: _Prepared) -> _Prepared:
-    """Убирает пробелы между цифрами: «1 050,00» становится «1050,00». Идёт в два прохода:
-    пробел между разрядами тоже мог бы оказаться соседом другого пробела."""
+    """Убирает пробелы между цифрами внутри строки: «1 050,00» становится «1050,00». Серия
+    пробелов убирается целиком, если с обеих сторон от неё цифры."""
     text = prepared.text
     keep: list[bool] = []
     for index, char in enumerate(text):
-        if not char.isspace():
+        if char not in _DIGIT_GAP:
             keep.append(True)
             continue
         left = index - 1
-        while left >= 0 and text[left].isspace():
+        while left >= 0 and text[left] in _DIGIT_GAP:
             left -= 1
         right = index + 1
-        while right < len(text) and text[right].isspace():
+        while right < len(text) and text[right] in _DIGIT_GAP:
             right += 1
         between_digits = (
             left >= 0
