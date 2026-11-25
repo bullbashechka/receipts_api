@@ -273,7 +273,12 @@ def get_documents_summary(
 
 @router.post(
     "/documents/reprocess-degraded",
-    responses={401: {"description": "нет или неверный токен"}},
+    responses={
+        401: {"description": "нет или неверный токен"},
+        429: {
+            "description": "превышен лимит повторного распознавания или очередь полна"
+        },
+    },
 )
 def reprocess_degraded_documents(
     user_id: Annotated[int, Depends(get_current_user_id)],
@@ -281,22 +286,37 @@ def reprocess_degraded_documents(
     """«Распознать заново все из резервного режима»: документы «на проверке», прочитанные
     резервным OCR или разобранные правилами, уходят на повторное распознавание. Исправленное
     человеком сохраняется, как при «Распознать заново». Выбирает человек, когда сервисы
-    восстановились: документ, который меняется сам, пока его правят, сбивал бы с толку."""
+    восстановились: документ, который меняется сам, пока его правят, сбивал бы с толку.
+    Всё действие расходует лимит повторного распознавания один раз. Отправляется столько,
+    сколько помещается в предел обработки, начиная с самых старых."""
     queued: list[int] = []
 
     with pool.connection() as conn:
-        # Документы блокируются по возрастанию номера, как и везде (зависимые копии новее).
-        for document_id in fetch_degraded_document_ids(conn=conn, user_id=user_id):
-            state = lock_document(conn=conn, document_id=document_id, user_id=user_id)
-            if state is None or state.status != Status.NEEDS_REVIEW:
-                continue
-            _restart(conn, state, document_id, user_id, bulk=True)
-            queued.append(document_id)
+        candidates = fetch_degraded_document_ids(conn=conn, user_id=user_id)
+        if candidates:
+            limits.ensure_room(conn, user_id)
+            room = limits.room_left(conn, user_id)
+            limits.take(limits.REPROCESS, user_id)
+
+            # Документы блокируются по возрастанию номера, как и везде (зависимые копии
+            # новее).
+            for document_id in candidates:
+                if len(queued) >= room:
+                    break
+                state = lock_document(
+                    conn=conn, document_id=document_id, user_id=user_id
+                )
+                if state is None or state.status != Status.NEEDS_REVIEW:
+                    continue
+                _restart(conn, state, document_id, user_id, bulk=True)
+                queued.append(document_id)
 
     for document_id in queued:
         _requeue(user_id, document_id)
 
-    return ReprocessDegradedOut(count=len(queued), document_ids=queued)
+    return ReprocessDegradedOut(
+        count=len(queued), total=len(candidates), document_ids=queued
+    )
 
 
 @router.get(
@@ -675,6 +695,7 @@ def choose_document_type(
         if queued:
             # Отказ откатывает транзакцию вместе со сменой типа.
             limits.ensure_room(conn, user_id, excluding=document_id)
+            limits.take(limits.REPROCESS, user_id)
 
         save_audit(
             conn=conn,
@@ -764,6 +785,7 @@ def reprocess_document(
             raise _refuse_status(state)
 
         limits.ensure_room(conn, user_id)
+        limits.take(limits.REPROCESS, user_id)
         _restart(conn, state, document_id, user_id)
         document = _reread(conn, document_id, user_id)
 

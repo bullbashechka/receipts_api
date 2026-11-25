@@ -197,6 +197,8 @@ class ReprocessDegradedOut(BaseModel):
     """Сколько документов из резервного режима отправлено на повторное распознавание."""
 
     count: int
+    # Сколько их всего: больше count, если в обработке не хватило места.
+    total: int
     document_ids: list[int]
 
 

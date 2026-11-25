@@ -342,6 +342,120 @@ def test_a_type_change_that_needs_no_recognition_works_with_a_full_queue(
     assert response.status_code == 200
 
 
+# ---------- Повторное распознавание ----------
+
+
+@pytest.fixture
+def recognized(insert_document):
+    """Документ с файлом «на проверке»: его можно распознать заново."""
+    return lambda: insert_document(
+        status="needs_review", type="receipt", file_format="jpg"
+    )
+
+
+@pytest.fixture
+def degraded(recognized, sql):
+    def _insert() -> int:
+        document_id = recognized()
+        sql(
+            "UPDATE documents SET ocr_engine = 'tesseract' WHERE id = %s",
+            (document_id,),
+        )
+        return document_id
+
+    return _insert
+
+
+def act(client: TestClient, document_id: int, action: str, **body):
+    return client.post(
+        f"/documents/{document_id}/{action}", json={"version": 1, **body}
+    )
+
+
+def reprocess_degraded(client: TestClient):
+    return client.post("/documents/reprocess-degraded")
+
+
+def small_reprocess_limit(monkeypatch, size: int) -> None:
+    monkeypatch.setattr(limits, "REPROCESS", replace(limits.REPROCESS, max=size))
+
+
+def test_the_thirty_first_reprocessing_in_an_hour_is_refused(
+    client: TestClient, recognized, sql
+):
+    for _ in range(30):
+        assert act(client, recognized(), "reprocess").status_code == 200
+    last = recognized()
+
+    response = act(client, last, "reprocess")
+
+    assert_refused(response, "Слишком много запросов", 3600)
+    assert sql("SELECT status, version FROM documents WHERE id = %s", (last,)) == [
+        ("needs_review", 1)
+    ]
+
+
+def test_only_a_type_change_that_rereads_the_text_spends_the_reprocessing_limit(
+    client: TestClient, recognized, sql, monkeypatch
+):
+    small_reprocess_limit(monkeypatch, 1)
+    with_text = recognized()
+    sql(
+        "INSERT INTO document_pages (document_id, page_number, original_key, ocr_text) "
+        "VALUES (%s, 1, 'page', 'текст чека')",
+        (with_text,),
+    )
+    assert act(client, recognized(), "reprocess").status_code == 200
+
+    assert act(client, recognized(), "type", type="z2").status_code == 200
+    assert act(client, with_text, "type", type="z2").status_code == 429
+    assert sql("SELECT type FROM documents WHERE id = %s", (with_text,)) == [
+        ("receipt",)
+    ]
+
+
+def test_reprocessing_all_degraded_documents_spends_one_action(
+    client: TestClient, degraded, recognized, monkeypatch
+):
+    small_reprocess_limit(monkeypatch, 2)
+    ids = [degraded() for _ in range(3)]
+
+    response = reprocess_degraded(client)
+
+    assert response.json() == {"count": 3, "total": 3, "document_ids": ids}
+    # Отправлять больше нечего: действие не расходуется.
+    assert reprocess_degraded(client).json()["count"] == 0
+    assert act(client, recognized(), "reprocess").status_code == 200
+    assert act(client, recognized(), "reprocess").status_code == 429
+
+
+def test_reprocessing_all_degraded_documents_sends_the_oldest_that_fit(
+    client: TestClient, degraded, waiting
+):
+    ids = [degraded() for _ in range(3)]
+    waiting(198)
+
+    response = reprocess_degraded(client)
+
+    assert response.json() == {"count": 2, "total": 3, "document_ids": ids[:2]}
+    refused = reprocess_degraded(client)
+    assert refused.status_code == 429
+    assert refused.json()["detail"] == IN_PROGRESS_TEXT
+
+
+def test_reprocessing_all_degraded_documents_respects_the_limit(
+    client: TestClient, degraded, recognized, sql, monkeypatch
+):
+    small_reprocess_limit(monkeypatch, 1)
+    assert act(client, recognized(), "reprocess").status_code == 200
+    document_id = degraded()
+
+    assert reprocess_degraded(client).status_code == 429
+    assert sql("SELECT status FROM documents WHERE id = %s", (document_id,)) == [
+        ("needs_review",)
+    ]
+
+
 # ---------- Тексты ----------
 
 
