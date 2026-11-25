@@ -169,7 +169,6 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .ui-nav-item .ui-i { color: var(--muted); }
 .ui-nav-item[aria-current="page"] .ui-i { color: var(--ink); }
 .ui-nav-count { margin-left: auto; font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
-.ui-nav-soon { margin-left: auto; font-family: var(--font-mono); font-size: 10px; letter-spacing: .04em; color: var(--muted); }
 .ui-sidebar-foot { margin-top: auto; padding: var(--space-3); border-top: 1px solid var(--line); }
 .ui-user { display: flex; align-items: center; gap: 10px; padding: 6px var(--space-3); border-radius: var(--radius-sm); }
 .ui-avatar {
@@ -497,6 +496,13 @@ button.ui-stat { font: inherit; color: inherit; background: var(--surface); }
 .ui-share .ui-progress { flex: 1; }
 .ui-stats-note { padding: var(--space-3) var(--space-5) var(--space-4); }
 
+/* ---------- Telegram ---------- */
+.ui-tg { display: grid; justify-items: center; gap: var(--space-4); padding: var(--space-8) var(--space-6); text-align: center; }
+.ui-tg p { margin: 0; max-width: 48ch; }
+.ui-tg-ok { width: 32px; height: 32px; color: var(--ok-ink); }
+.ui-tg-qr { width: 216px; height: 216px; max-width: 100%; border: 1px solid var(--line); border-radius: var(--radius-md); }
+.ui-tg-timer { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
 /* ---------- Узкий экран (PRD §6.18) ----------
    Интерфейс рассчитан на окно от 1280 px. Меньше: одна колонка, меню строкой над
    содержимым, страница прокручивается целиком. Отдельной мобильной версии нет. */
@@ -509,8 +515,8 @@ button.ui-stat { font: inherit; color: inherit; background: var(--surface); }
   .ui-sidebar { grid-row: 2; flex-direction: row; align-items: center; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); }
   .ui-main { grid-row: 3; overflow: visible; }
   .ui-main.is-flush { overflow: visible; }
-  .ui-app .ui-brand, .ui-app .ui-nav-section, .ui-app .ui-user-mail, .ui-app .ui-nav-soon,
-  .ui-app.is-rail .ui-nav-section, .ui-app.is-rail .ui-user-mail, .ui-app.is-rail .ui-nav-soon { display: none; }
+  .ui-app .ui-brand, .ui-app .ui-nav-section, .ui-app .ui-user-mail,
+  .ui-app.is-rail .ui-nav-section, .ui-app.is-rail .ui-user-mail { display: none; }
   .ui-nav { display: flex; padding: 6px var(--space-3); gap: var(--space-1); }
   .ui-nav-item { flex: none; }
   .ui-nav-count { margin-left: var(--space-1); }

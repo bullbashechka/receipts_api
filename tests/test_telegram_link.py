@@ -46,6 +46,8 @@ def test_a_link_code_comes_as_a_deep_link_with_a_qr_code(client: TestClient, sql
     assert len(code) == 32
     expires_at = datetime.fromisoformat(body["expires_at"])
     assert timedelta(minutes=14) < expires_at - before < timedelta(minutes=16)
+    # Обратный отсчёт на экране не зависит от часов компьютера.
+    assert body["expires_in"] == 900
     # Картинку интерфейс показывает как есть: это data: с SVG.
     assert body["qr"].startswith("data:image/svg+xml")
     assert "<svg" in unquote(body["qr"].split(",", 1)[1]) or "<svg" in (

@@ -11,6 +11,7 @@ const ROUTES = [
   { name: "registry", pattern: /^\/documents$/ },
   { name: "document", pattern: /^\/documents\/(\d+)$/, params: ["id"] },
   { name: "stats", pattern: /^\/stats$/ },
+  { name: "telegram", pattern: /^\/telegram$/ },
 ];
 
 /** Разбирает hash: { name, params, query, public } или null для неизвестного адреса. */

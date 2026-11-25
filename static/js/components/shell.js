@@ -18,7 +18,7 @@ const NAV = [
   },
   {
     section: "Каналы",
-    items: [{ name: "telegram", icon: "send", label: "Telegram", soon: true }],
+    items: [{ name: "telegram", href: "#/telegram", icon: "send", label: "Telegram" }],
   },
 ];
 
@@ -50,14 +50,6 @@ export function createShell({ user, onLogout }) {
       if (item.counter) {
         counter = h("span", { class: "ui-nav-count ui-hide-rail", hidden: true });
         content.push(counter);
-      }
-      if (item.soon) {
-        content.push(h("span", { class: "ui-nav-soon ui-hide-rail" }, "СКОРО"));
-        return h(
-          "span",
-          { class: "ui-nav-item", "aria-disabled": "true", title: item.label },
-          ...content,
-        );
       }
       const link = h("a", { class: "ui-nav-item", href: item.href, "aria-label": item.label }, ...content);
       links.set(item.name, link);

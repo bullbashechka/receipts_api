@@ -42,7 +42,10 @@ def create_link_code(
 
     deep_link = f"https://t.me/{TELEGRAM_BOT_USERNAME}?start={code}"
     return TelegramLinkCodeOut(
-        deep_link=deep_link, expires_at=expires_at, qr=_qr_data_uri(deep_link)
+        deep_link=deep_link,
+        expires_at=expires_at,
+        expires_in=linking.CODE_LIFETIME_MINUTES * 60,
+        qr=_qr_data_uri(deep_link),
     )
 
 

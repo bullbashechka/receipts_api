@@ -16,6 +16,7 @@ import * as manualScreen from "./screens/manual.js";
 import * as registerScreen from "./screens/register.js";
 import * as registryScreen from "./screens/registry.js";
 import * as statsScreen from "./screens/stats.js";
+import * as telegramScreen from "./screens/telegram.js";
 import * as uploadScreen from "./screens/upload.js";
 import { logout, onSessionEnd, session, startSession } from "./session.js";
 import { startPolling } from "./poll.js";
@@ -29,6 +30,7 @@ const SCREENS = {
   registry: registryScreen,
   document: cardScreen,
   stats: statsScreen,
+  telegram: telegramScreen,
 };
 
 const TITLES = {
@@ -39,6 +41,7 @@ const TITLES = {
   registry: "Реестр",
   document: "Документ",
   stats: "Расходы",
+  telegram: "Telegram",
 };
 
 const root = document.getElementById("root");

@@ -385,6 +385,8 @@ class TelegramLinkCodeOut(BaseModel):
     # Ссылка t.me/<бот>?start=<код>, срок действия и QR-код этой ссылки (data:).
     deep_link: str
     expires_at: datetime
+    # Сколько секунд ссылка ещё действует: для обратного отсчёта без сверки часов.
+    expires_in: int
     qr: str
 
 
