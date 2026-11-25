@@ -152,6 +152,23 @@ def test_other_messages_are_answered_while_an_album_is_collected(
     assert fake_telegram.texts()[1:] == ["Документы приняты (2), распознаю…"]
 
 
+def test_a_pending_album_does_not_make_the_bot_spin(
+    client: TestClient, fake_telegram, clock
+):
+    pauses: list[float] = []
+    runner = bot.Bot(clock=clock, sleep=pauses.append)
+    link(client, fake_telegram, runner)
+    album(fake_telegram, 2)
+    # Обработанное сообщение после альбома Telegram присылает снова, пока тот копится.
+    fake_telegram.message("/help")
+
+    runner.poll_once()
+    runner.poll_once()
+    runner.poll_once()
+
+    assert pauses == [bot.ALBUM_PAUSE, bot.ALBUM_PAUSE]
+
+
 def test_a_restart_while_collecting_loses_and_doubles_nothing(
     fake_telegram, telegram_bot, clock, sql
 ):

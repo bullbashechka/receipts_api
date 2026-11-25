@@ -217,11 +217,11 @@ class Bot:
         updates = deps.telegram_client.get_updates(self._offset(), timeout=timeout)
         self.health.success()
 
-        fresh = 0
+        fresh = False
         for update in updates:
             if update["update_id"] not in self._pending_ids():
-                fresh += 1
-                self.handle_update(update)
+                # Не `fresh or ...`: обновление обрабатывается, даже когда новое уже было.
+                fresh = self.handle_update(update) or fresh
 
         self._flush_albums()
         if self._albums and not fresh:
@@ -245,7 +245,8 @@ class Bot:
             return min(pending)
         return None if self._watermark is None else self._watermark + 1
 
-    def handle_update(self, update: dict[str, Any]) -> None:
+    def handle_update(self, update: dict[str, Any]) -> bool:
+        """Обрабатывает обновление. False, если оно уже было обработано раньше."""
         update_id = update["update_id"]
         token = start_log_context(request_id=str(uuid.uuid4()))
         try:
@@ -255,7 +256,7 @@ class Bot:
                 with pool.connection() as conn:
                     watermark = self._save_offset(conn, update_id)
                 self._remember(update_id, watermark)
-                return
+                return False
 
             self._handle_safely(
                 update,
@@ -263,6 +264,7 @@ class Bot:
                 lambda: self._give_up(update),
                 "сообщение не обработано",
             )
+            return True
         finally:
             reset_log_context(token)
 
