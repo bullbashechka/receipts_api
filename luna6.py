@@ -100,7 +100,6 @@ class Luna6Client:
 
         body = {
             "model": self._model,
-            "temperature": 0,
             "messages": [
                 {
                     "role": "user",
