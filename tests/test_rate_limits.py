@@ -3,12 +3,18 @@
 import ipaddress
 import logging
 import re
+from dataclasses import replace
 
 import pytest
 from fastapi.testclient import TestClient
+from make_files import jpeg
+from test_bot import Clock, link
 
+import bot
 import limits
 from api import app
+from deps import storage
+from storage import StorageUnavailableError
 
 WAIT = r"(\d+ (секунд[уы]?|минут[уы]?))"
 
@@ -163,6 +169,91 @@ def test_one_address_gets_ten_registrations_an_hour(client: TestClient):
         response.json()["detail"] == "Слишком много запросов, повторите через 60 минут"
     )
     assert 3500 < int(response.headers["Retry-After"]) <= 3600
+
+
+# ---------- Приём файлов ----------
+
+
+def upload(client: TestClient, *contents: bytes):
+    return client.post(
+        "/documents/upload",
+        files=[
+            ("files", (f"{number}.jpg", content, "image/jpeg"))
+            for number, content in enumerate(contents)
+        ],
+    )
+
+
+def outcomes(response) -> list[str]:
+    return [item["result"] for item in response.json()]
+
+
+@pytest.fixture
+def small_upload_limit(monkeypatch) -> None:
+    monkeypatch.setattr(limits, "UPLOADS", replace(limits.UPLOADS, max=2))
+
+
+def test_the_hourly_upload_limit_is_shared_by_the_web_and_the_bot(
+    client: TestClient, fake_telegram, sql
+):
+    runner = bot.Bot(clock=Clock(), sleep=lambda seconds: None)
+    link(client, fake_telegram, runner)
+
+    for batch in range(3):
+        response = upload(client, *[jpeg(64 + batch * 20 + n, 48) for n in range(20)])
+        assert set(outcomes(response)) == {"created"}
+    for number in range(41):
+        fake_telegram.photo(jpeg(300 + number, 48))
+    runner.poll_once()
+
+    assert sql("SELECT count(*) FROM documents") == [(100,)]
+    assert "Превышен лимит загрузок" in fake_telegram.texts()[-1]
+
+    response = upload(client, jpeg(500, 48))
+    assert response.status_code == 429
+    assert 1 <= int(response.headers["Retry-After"]) <= 3600
+    (item,) = response.json()
+    assert (item["result"], item["error"]) == ("rejected", "Превышен лимит загрузок")
+    assert item["retry_after"] == int(response.headers["Retry-After"])
+
+
+def test_a_batch_over_the_limit_takes_what_fits(client: TestClient, small_upload_limit):
+    response = upload(client, jpeg(70), jpeg(71), jpeg(72))
+
+    assert response.status_code == 202
+    assert outcomes(response) == ["created", "created", "rejected"]
+    assert response.json()[0]["retry_after"] is None
+    assert response.json()[2]["retry_after"] > 0
+
+
+def test_duplicates_and_refused_files_do_not_spend_the_upload_limit(
+    client: TestClient, small_upload_limit
+):
+    first = jpeg(70)
+    assert outcomes(upload(client, first)) == ["created"]
+    for _ in range(3):
+        assert outcomes(upload(client, first)) == ["duplicate"]
+        assert outcomes(upload(client, b"not a picture")) == ["rejected"]
+
+    assert outcomes(upload(client, jpeg(71))) == ["created"]
+    assert upload(client, jpeg(72)).status_code == 429
+    # Уже принятый файл по-прежнему узнаётся и при исчерпанном лимите.
+    assert outcomes(upload(client, first)) == ["duplicate"]
+
+
+def test_a_file_the_storage_did_not_take_does_not_spend_the_upload_limit(
+    client: TestClient, small_upload_limit, monkeypatch
+):
+    with monkeypatch.context() as broken:
+
+        def fail(*args, **kwargs):
+            raise StorageUnavailableError("down")
+
+        broken.setattr(storage, "put", fail)
+        for _ in range(3):
+            assert upload(client, jpeg(70)).status_code == 503
+
+    assert outcomes(upload(client, jpeg(70), jpeg(71))) == ["created", "created"]
 
 
 # ---------- Тексты ----------

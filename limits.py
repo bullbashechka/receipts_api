@@ -37,6 +37,10 @@ class Limit:
 LOGIN_PAIR = Limit("login_pair", 5, 60)
 LOGIN_IP = Limit("login_ip", 20, 60)
 REGISTER_IP = Limit("register_ip", 10, 60 * 60)
+# Принятые файлы пользователя из веба и Telegram вместе (intake.accept_file).
+UPLOADS = Limit(
+    "uploads", 100, 60 * 60, "Превышен лимит загрузок, повторите через {wait}"
+)
 
 
 class RateLimited(Exception):

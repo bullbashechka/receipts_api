@@ -25,6 +25,7 @@ from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
+import limits
 from db import save_audit
 from deps import job_queue, storage
 from storage import StorageUnavailableError, original_key
@@ -71,6 +72,7 @@ ERROR_PDF_ENCRYPTED = "PDF защищён паролем"
 ERROR_PIXELS = "Изображение больше 50 мегапикселей"
 ERROR_BROKEN = "Файл повреждён"
 ERROR_STORAGE = "Хранилище временно недоступно"
+ERROR_UPLOAD_LIMIT = "Превышен лимит загрузок"
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -86,6 +88,8 @@ class AcceptResult:
     # что делать с документом в «ошибке обработки».
     document_status: str | None = None
     error: str | None = None
+    # Отказ по лимиту: через сколько секунд тот же файл можно отправить снова.
+    retry_after: int | None = None
 
 
 class _Rejected(Exception):
@@ -194,8 +198,12 @@ def _duplicate(filename: str, found: tuple[int, str]) -> AcceptResult:
     )
 
 
-def _rejected(filename: str, error: str) -> AcceptResult:
-    return AcceptResult(filename=filename, result="rejected", error=error)
+def _rejected(
+    filename: str, error: str, retry_after: int | None = None
+) -> AcceptResult:
+    return AcceptResult(
+        filename=filename, result="rejected", error=error, retry_after=retry_after
+    )
 
 
 def accept_file(
@@ -208,7 +216,9 @@ def accept_file(
 ) -> AcceptResult:
     """Принимает один файл. Не поднимает исключений из-за самого файла: отказ это результат
     rejected с причиной. Недоступное хранилище тоже rejected («Хранилище временно
-    недоступно»); отличить его от остальных отказов можно через is_storage_failure."""
+    недоступно»); отличить его от остальных отказов можно через is_storage_failure.
+    Принятый файл расходует лимит загрузок пользователя: при отказе по лимиту у результата
+    есть retry_after. Дубликат и отклонённый файл лимит не тратят."""
     try:
         inspected = inspect_file(content)
     except _Rejected as error:
@@ -220,6 +230,40 @@ def accept_file(
     if found is not None:
         return _duplicate(filename, found)
 
+    try:
+        limits.take(limits.UPLOADS, user_id)
+    except limits.RateLimited as error:
+        return _rejected(filename, ERROR_UPLOAD_LIMIT, error.retry_after)
+
+    # Место в лимите занято: если документ не появится, оно возвращается.
+    result = None
+    try:
+        result = _store(
+            conn,
+            user_id=user_id,
+            filename=filename,
+            content=content,
+            source=source,
+            inspected=inspected,
+            sha256=sha256,
+        )
+    finally:
+        if result is None or result.result != "created":
+            limits.release(limits.UPLOADS, user_id)
+    return result
+
+
+def _store(
+    conn: psycopg.Connection,
+    *,
+    user_id: int,
+    filename: str,
+    content: bytes,
+    source: str,
+    inspected: _Inspected,
+    sha256: str,
+) -> AcceptResult:
+    """Объект в хранилище и строка документа для проверенного нового файла."""
     # Номер документа нужен заранее: он входит в ключ объекта в хранилище.
     row = conn.execute(
         "SELECT nextval(pg_get_serial_sequence('documents', 'id'))"

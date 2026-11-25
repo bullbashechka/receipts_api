@@ -306,6 +306,8 @@ class UploadResultOut(BaseModel):
     # подсказывает «Распознать заново».
     document_status: str | None
     error: str | None
+    # Отказ по лимиту: через сколько секунд тот же файл можно отправить снова.
+    retry_after: int | None = None
 
 
 class AuditEntryOut(BaseModel):
