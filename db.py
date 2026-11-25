@@ -2021,3 +2021,40 @@ def delay_notification(
         """,
         (delay_seconds, int(count_attempt), error, notification_id),
     )
+
+
+def save_update_result(
+    conn: psycopg.Connection, update_id: int, result: dict[str, Any]
+) -> None:
+    """Итог приёма файла из альбома: по нему собирается общий ответ, даже после
+    перезапуска бота."""
+    conn.execute(
+        "UPDATE telegram_updates SET result = %s WHERE update_id = %s",
+        (Jsonb(result), update_id),
+    )
+
+
+def fetch_album_results(
+    conn: psycopg.Connection, chat_id: int, media_group_id: str
+) -> list[tuple[int, dict[str, Any]]]:
+    """Итоги файлов альбома, о которых ещё не ответили, по порядку сообщений."""
+    rows = conn.execute(
+        """
+        SELECT update_id, result FROM telegram_updates
+        WHERE chat_id = %s AND media_group_id = %s AND result IS NOT NULL
+          AND NOT coalesce((result ->> 'replied')::boolean, false)
+        ORDER BY update_id
+        """,
+        (chat_id, media_group_id),
+    ).fetchall()
+    return [(row[0], row[1]) for row in rows]
+
+
+def mark_album_replied(conn: psycopg.Connection, update_ids: list[int]) -> None:
+    conn.execute(
+        """
+        UPDATE telegram_updates SET result = result || '{"replied": true}'
+        WHERE update_id = ANY(%s)
+        """,
+        (update_ids,),
+    )

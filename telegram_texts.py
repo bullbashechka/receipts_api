@@ -8,6 +8,7 @@
 import html
 import ipaddress
 from collections.abc import Sequence
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from amounts import format_date
@@ -42,6 +43,9 @@ DOWNLOAD_FAILED = "Не удалось получить файл из Telegram, 
 STORAGE_UNAVAILABLE = (
     "Хранилище временно недоступно, отправьте документ ещё раз через несколько минут"
 )
+FILE_FAILED = "Не удалось обработать файл"
+# Имя файла в списке альбома: длинные имена не должны раздуть сообщение за предел Telegram.
+_MAX_LABEL = 64
 _RETRY_HINT = (
     "Он в статусе «ошибка обработки»: нажмите «Распознать заново» в веб-приложении."
 )
@@ -139,6 +143,64 @@ def rejected(error: str) -> str:
     if error == DOWNLOAD_FAILED:
         return DOWNLOAD_FAILED
     return f"{html.escape(error, quote=False)}. Допустимые форматы: {_FORMATS}"
+
+
+@dataclass(frozen=True)
+class AlbumEntry:
+    """Один файл альбома: имя или номер и итог приёма."""
+
+    label: str
+    outcome: str  # created, duplicate или rejected
+    document_id: int | None = None
+    document_status: str | None = None
+    error: str | None = None
+
+
+# Причины отказа, при которых совет о форматах ни при чём, и как они звучат в списке.
+_TEMPORARY_REASONS = {
+    ERROR_STORAGE: "хранилище временно недоступно, отправьте ещё раз через несколько минут",
+    DOWNLOAD_FAILED: "не удалось получить из Telegram, отправьте ещё раз",
+    FILE_FAILED: FILE_FAILED,
+}
+
+
+def _short(label: str) -> str:
+    if len(label) > _MAX_LABEL:
+        label = label[: _MAX_LABEL - 1] + "…"
+    return html.escape(label, quote=False)
+
+
+def album(entries: Sequence[AlbumEntry]) -> str:
+    """Один ответ на альбом: сколько принято, что уже было и что не принято."""
+    created = sum(entry.outcome == "created" for entry in entries)
+    parts = [
+        f"Документы приняты ({created}), распознаю…"
+        if created
+        else "Новые документы не приняты."
+    ]
+
+    duplicates = []
+    for entry in entries:
+        if entry.outcome == "duplicate" and entry.document_id is not None:
+            line = f"• {_short(entry.label)}: {_link_line(document_url(entry.document_id))}"
+            if entry.document_status == Status.FAILED:
+                line += f"\n  {_RETRY_HINT}"
+            duplicates.append(line)
+    if duplicates:
+        parts.append("Уже загружены:\n" + "\n".join(duplicates))
+
+    refused = [entry for entry in entries if entry.outcome == "rejected"]
+    if refused:
+        lines = [
+            f"• {_short(entry.label)}: "
+            f"{_TEMPORARY_REASONS.get(entry.error or '', html.escape(entry.error or '', quote=False))}"
+            for entry in refused
+        ]
+        parts.append("Не приняты:\n" + "\n".join(lines))
+        if any(entry.error not in _TEMPORARY_REASONS for entry in refused):
+            parts.append(f"Допустимые форматы: {_FORMATS}")
+
+    return "\n\n".join(parts)
 
 
 def _link_line(url: str) -> str:

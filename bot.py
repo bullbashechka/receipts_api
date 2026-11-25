@@ -34,14 +34,17 @@ from config import LOG_LEVEL, METRICS_PORT
 from db import (
     RegistryFilter,
     TelegramLink,
+    fetch_album_results,
     fetch_bot_offset,
     fetch_documents,
     fetch_telegram_link_by_telegram_id,
     get_user_by_id,
     is_update_processed,
+    mark_album_replied,
     save_bot_offset,
     save_reply,
     save_telegram_update,
+    save_update_result,
 )
 from deps import job_queue, pool, wait_for_schema
 from intake import (
@@ -71,6 +74,12 @@ STALE_AFTER = 120.0
 NOTICE_PERIOD = 60
 
 STATUS_COUNT = 5
+
+# Альбом собирается это время после первого его сообщения (или до десяти файлов).
+ALBUM_WAIT = 2.0
+ALBUM_LIMIT = 10
+# Пока альбом копится, getUpdates отдаёт его сообщения сразу: пауза, чтобы не стучать зря.
+ALBUM_PAUSE = 0.5
 
 Message = dict[str, Any]
 
@@ -103,6 +112,13 @@ class Health:
         return self._last is not None and self._clock() - self._last <= STALE_AFTER
 
 
+@dataclass
+class Album:
+    started: float
+    # update_id -> обновление; обработанные убираются.
+    items: dict[int, dict[str, Any]]
+
+
 class Chat:
     """Ответы в чат того сообщения, которое сейчас обрабатывается. Пишет их в outbox
     внутри транзакции и запоминает номера, чтобы отправить после коммита."""
@@ -123,15 +139,20 @@ class Chat:
         user_id: int | None = None,
         link: str | None = None,
         chat_id: int | None = None,
+        key: int | None = None,
+        reply_to: int | None = None,
     ) -> None:
-        """Ответ на это сообщение, а с `chat_id` отдельное сообщение в другой чат."""
+        """Ответ на это сообщение, а с `chat_id` отдельное сообщение в другой чат. `key` и
+        `reply_to` задают ответ на альбом: он называется по первому его сообщению."""
         other = chat_id is not None
+        if reply_to is None and not other:
+            reply_to = self.message_id
         notification = save_reply(
             self.conn,
-            event_key=f"reply:{self.update_id}" + (":other" if other else ""),
+            event_key=f"reply:{key or self.update_id}" + (":other" if other else ""),
             user_id=user_id,
             chat_id=chat_id if chat_id is not None else self.chat_id,
-            reply_to=None if other else self.message_id,
+            reply_to=reply_to,
             text=text,
             link=link,
             lease_seconds=notifications.REPLY_LEASE_SECONDS,
@@ -152,6 +173,9 @@ class Bot:
         self.health = Health(clock)
         self._watermark: int | None = None
         self._watermark_loaded = False
+        # Наибольший обработанный update_id: смещение, когда не ждёт ни один альбом.
+        self._highest = 0
+        self._albums: dict[tuple[int, str], Album] = {}
 
     def stop(self) -> None:
         self._stopping.set()
@@ -187,17 +211,38 @@ class Bot:
             failures = 0
 
     def poll_once(self) -> None:
-        """Один запрос getUpdates и обработка того, что он вернул."""
-        updates = deps.telegram_client.get_updates(self._offset(), timeout=POLL_TIMEOUT)
+        """Один запрос getUpdates, обработка того, что он вернул, и альбомы, которые
+        собирались достаточно долго."""
+        timeout = 0 if self._albums else POLL_TIMEOUT
+        updates = deps.telegram_client.get_updates(self._offset(), timeout=timeout)
         self.health.success()
+
+        fresh = 0
         for update in updates:
-            self.handle_update(update)
+            if update["update_id"] not in self._pending_ids():
+                fresh += 1
+                self.handle_update(update)
+
+        self._flush_albums()
+        if self._albums and not fresh:
+            self._sleep(ALBUM_PAUSE)
+
+    def _pending_ids(self) -> set[int]:
+        return {
+            update_id for album in self._albums.values() for update_id in album.items
+        }
 
     def _offset(self) -> int | None:
         if not self._watermark_loaded:
             with pool.connection() as conn:
                 self._watermark = fetch_bot_offset(conn)
             self._watermark_loaded = True
+
+        pending = self._pending_ids()
+        if pending:
+            # Telegram не должен считать полученными сообщения альбома, пока он не принят:
+            # после перезапуска он пришлёт их снова.
+            return min(pending)
         return None if self._watermark is None else self._watermark + 1
 
     def handle_update(self, update: dict[str, Any]) -> None:
@@ -209,27 +254,62 @@ class Bot:
             if done:
                 with pool.connection() as conn:
                     watermark = self._save_offset(conn, update_id)
-                self._watermark = watermark
+                self._remember(update_id, watermark)
                 return
 
-            try:
-                self._process(update)
-            except psycopg.OperationalError:
-                raise
-            except Exception:
-                # Сообщение, которое ломает обработку, не должно останавливать бота.
-                logger.exception("сообщение не обработано", extra={"stage": "update"})
-                self._give_up(update)
+            self._handle_safely(
+                update,
+                lambda: self._process(update),
+                lambda: self._give_up(update),
+                "сообщение не обработано",
+            )
         finally:
             reset_log_context(token)
 
+    def _handle_safely(
+        self,
+        update: dict[str, Any],
+        action: Callable[[], None],
+        fallback: Callable[[], None],
+        failure: str,
+    ) -> None:
+        """Сообщение, которое ломает обработку, не должно останавливать бота: после сбоя
+        выполняется запасной путь, а если падает и он, обновление просто отмечается
+        обработанным. Сбой базы (OperationalError) поднимается: смещение не сдвигается и
+        всё повторится."""
+        for step in (action, fallback):
+            try:
+                step()
+                return
+            except psycopg.OperationalError:
+                raise
+            except Exception:
+                logger.exception(failure, extra={"stage": "update"})
+        self._skip(update)
+
+    def _skip(self, update: dict[str, Any]) -> None:
+        update_id = update["update_id"]
+        with pool.connection() as conn:
+            save_telegram_update(conn, update_id, chat_id=0)
+            watermark = self._save_offset(conn, update_id)
+        self._remember(update_id, watermark)
+
     def _save_offset(self, conn: psycopg.Connection, update_id: int) -> int:
-        """Записывает смещение после обработанного обновления и возвращает его. В память
-        оно попадает только после коммита: иначе при сбое Telegram получил бы подтверждение
-        сообщения, которого мы не обработали."""
-        watermark = max(self._watermark or 0, update_id)
+        """Записывает смещение после обработанного обновления и возвращает его: до первого
+        сообщения ждущих альбомов или до наибольшего обработанного. В память оно попадает
+        только после коммита (_remember): иначе при сбое Telegram получил бы
+        подтверждение сообщения, которого мы не обработали."""
+        pending = self._pending_ids() - {update_id}
+        if pending:
+            watermark = min(pending) - 1
+        else:
+            watermark = max(self._highest, self._watermark or 0, update_id)
         save_bot_offset(conn, watermark)
         return watermark
+
+    def _remember(self, update_id: int, watermark: int) -> None:
+        self._highest = max(self._highest, update_id)
+        self._watermark = max(self._watermark or 0, watermark)
 
     def _process(self, update: dict[str, Any]) -> None:
         update_id = update["update_id"]
@@ -238,7 +318,7 @@ class Bot:
             with pool.connection() as conn:
                 save_telegram_update(conn, update_id, chat_id=0)
                 watermark = self._save_offset(conn, update_id)
-            self._watermark = watermark
+            self._remember(update_id, watermark)
             return
 
         if message["chat"].get("type") == "private":
@@ -249,10 +329,114 @@ class Bot:
                         conn, message["from"]["id"]
                     )
                 if link is not None:
-                    self._receive(update_id, message, attachment)
+                    if message.get("media_group_id"):
+                        self._collect(update, message)
+                    else:
+                        self._receive(update_id, message, attachment)
                     return
 
         self._commit(update_id, message, self._answer)
+
+    def _collect(self, update: dict[str, Any], message: Message) -> None:
+        """Откладывает файл альбома, пока не соберутся остальные."""
+        key = (message["chat"]["id"], str(message["media_group_id"]))
+        if key not in self._albums:
+            self._albums[key] = Album(self._clock(), {})
+        self._albums[key].items[update["update_id"]] = update
+
+    def _flush_albums(self) -> None:
+        now = self._clock()
+        for key, album in list(self._albums.items()):
+            if len(album.items) >= ALBUM_LIMIT or now - album.started >= ALBUM_WAIT:
+                # Сбой базы оставляет непринятые файлы в альбоме: он повторится.
+                for update_id in sorted(album.items):
+                    self._receive_item(
+                        album.items[update_id], last=len(album.items) == 1
+                    )
+                    del album.items[update_id]
+                del self._albums[key]
+
+    def _receive_item(self, update: dict[str, Any], *, last: bool) -> None:
+        """Принимает один файл альбома. С последним уходит общий ответ."""
+        token = start_log_context(request_id=str(uuid.uuid4()))
+        failure = AcceptResult(
+            filename="", result="rejected", error=telegram_texts.FILE_FAILED
+        )
+        try:
+            self._handle_safely(
+                update,
+                lambda: self._accept_item(update, last=last),
+                lambda: self._accept_item(update, last=last, failure=failure),
+                "файл альбома не обработан",
+            )
+        finally:
+            reset_log_context(token)
+
+    def _accept_item(
+        self,
+        update: dict[str, Any],
+        *,
+        last: bool,
+        failure: AcceptResult | None = None,
+    ) -> None:
+        update_id = update["update_id"]
+        message = update["message"]
+        attachment = _attachment_of(message)
+        if attachment is None:
+            raise RuntimeError("в альбоме сообщение без файла")
+        content = failure or self._download(attachment)
+
+        def accept(chat: Chat, message: Message) -> None:
+            link = fetch_telegram_link_by_telegram_id(chat.conn, message["from"]["id"])
+            if link is None:
+                if self._may_notify(chat.chat_id):
+                    chat.reply(telegram_texts.instruction())
+                return
+            result = self._accept(chat, link, attachment, content)
+            save_update_result(
+                chat.conn,
+                update_id,
+                {
+                    "outcome": result.result,
+                    "document_id": result.document_id,
+                    "status": result.document_status,
+                    "error": result.error,
+                    "name": attachment.file_name,
+                    "photo": "photo" in message,
+                    "message_id": message.get("message_id"),
+                },
+            )
+            if last:
+                self._reply_album(chat, link, str(message["media_group_id"]))
+
+        self._commit(update_id, message, accept)
+
+    def _reply_album(self, chat: Chat, link: TelegramLink, media_group_id: str) -> None:
+        results = fetch_album_results(chat.conn, chat.chat_id, media_group_id)
+        if not results:
+            return
+
+        entries = []
+        for position, (_, item) in enumerate(results, start=1):
+            kind = "Фото" if item["photo"] else "Файл"
+            entries.append(
+                telegram_texts.AlbumEntry(
+                    label=item["name"] or f"{kind} {position}",
+                    outcome=item["outcome"],
+                    document_id=item["document_id"],
+                    document_status=item["status"],
+                    error=item["error"],
+                )
+            )
+
+        first_id, first = results[0]
+        chat.reply(
+            telegram_texts.album(entries),
+            user_id=link.user_id,
+            key=first_id,
+            reply_to=first["message_id"],
+        )
+        mark_album_replied(chat.conn, [update_id for update_id, _ in results])
 
     def _receive(
         self, update_id: int, message: Message, attachment: Attachment
@@ -267,7 +451,9 @@ class Bot:
                 if self._may_notify(chat.chat_id):
                     chat.reply(telegram_texts.instruction())
                 return
-            self._accept(chat, link, attachment, content)
+            self._reply_single(
+                chat, link, self._accept(chat, link, attachment, content)
+            )
 
         self._commit(update_id, message, accept)
 
@@ -305,21 +491,26 @@ class Bot:
         link: TelegramLink,
         attachment: Attachment,
         content: bytes | AcceptResult,
-    ) -> None:
+    ) -> AcceptResult:
         bind_log_context(user_id=link.user_id)
         if isinstance(content, AcceptResult):
-            result = content
-        else:
-            result = accept_file(
-                chat.conn,
-                user_id=link.user_id,
-                filename=attachment.file_name or "",
-                content=content,
-                source="telegram",
-            )
+            return content
 
+        result = accept_file(
+            chat.conn,
+            user_id=link.user_id,
+            filename=attachment.file_name or "",
+            content=content,
+            source="telegram",
+        )
         if result.result == "created":
             chat.accepted.append(result)
+        return result
+
+    def _reply_single(
+        self, chat: Chat, link: TelegramLink, result: AcceptResult
+    ) -> None:
+        if result.result == "created":
             chat.reply(telegram_texts.ACCEPTED, user_id=link.user_id)
         elif result.result == "duplicate" and result.document_id is not None:
             chat.reply(
@@ -342,11 +533,12 @@ class Bot:
         после коммита отправляет записанные ответы."""
         with pool.connection() as conn:
             chat = Chat(conn, update_id, message)
-            if not save_telegram_update(conn, update_id, chat.chat_id):
+            media_group_id = message.get("media_group_id")
+            if not save_telegram_update(conn, update_id, chat.chat_id, media_group_id):
                 return
             action(chat, message)
             watermark = self._save_offset(conn, update_id)
-        self._watermark = watermark
+        self._remember(update_id, watermark)
 
         # Транзакция зафиксирована: worker увидит принятый документ.
         enqueue_created(chat.accepted)
