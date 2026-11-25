@@ -41,7 +41,15 @@ from db import (
     save_audit,
     touch_documents,
 )
-from deps import job_queue, llm_client, luna6_client, parse_cache, pool, storage
+from deps import (
+    job_queue,
+    llm_client,
+    luna6_client,
+    parse_cache,
+    pool,
+    storage,
+    wait_for_schema,
+)
 from jobs import Job
 from logging_setup import (
     bind_log_context,
@@ -414,25 +422,6 @@ def _log_failure(future: "Future[None]") -> None:
     error = future.exception()
     if error is not None:
         logger.error("необработанная ошибка задания", exc_info=error)
-
-
-def wait_for_schema(timeout: float = 120.0) -> None:
-    """Миграции выполняет api при запуске: worker ждёт, пока появится нужная таблица."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            with pool.connection() as conn:
-                ready = conn.execute(
-                    "SELECT 1 FROM information_schema.tables "
-                    "WHERE table_name = 'notifications_outbox'"
-                ).fetchone()
-            if ready is not None:
-                return
-        except psycopg.OperationalError:
-            pass
-        if time.monotonic() > deadline:
-            raise RuntimeError("схема базы не готова: миграции не выполнены")
-        time.sleep(2.0)
 
 
 def main() -> int:

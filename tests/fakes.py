@@ -1,6 +1,7 @@
 """Подмены внешних сервисов для тестов: luna6, OpenAI и Telegram Bot API не вызываются,
 ответы задаёт тест."""
 
+import itertools
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -132,6 +133,9 @@ class FakeTelegram:
         self.reject_buttons = False
         # Выполняется на каждый sendMessage до записи: тесты останавливают отправку.
         self.on_send: Callable[[dict], None] = lambda body: None
+        self._update_ids = itertools.count(1)
+        self._message_ids = itertools.count(100)
+        self._file_ids = itertools.count(1)
 
     def client(self, breaker: CircuitBreaker | None = None) -> TelegramClient:
         return TelegramClient(
@@ -141,6 +145,65 @@ class FakeTelegram:
             transport=httpx.MockTransport(self._handle),
             sleep=lambda seconds: None,
         )
+
+    # Сообщения пользователя боту
+
+    def message(
+        self,
+        text: str | None = None,
+        *,
+        user_id: int = 500,
+        chat_id: int | None = None,
+        chat_type: str = "private",
+        username: str | None = "nurlan",
+        media_group_id: str | None = None,
+        **content: object,
+    ) -> dict:
+        """Ставит в очередь обновление с сообщением и возвращает его. `content` это
+        дополнительные поля сообщения: photo, document, sticker и так далее."""
+        message: dict = {
+            "message_id": next(self._message_ids),
+            "date": 1_764_000_000,
+            "chat": {"id": chat_id or user_id, "type": chat_type},
+            "from": {"id": user_id, "is_bot": False, "username": username},
+            **content,
+        }
+        if text is not None:
+            message["text"] = text
+        if media_group_id is not None:
+            message["media_group_id"] = media_group_id
+        update = {"update_id": next(self._update_ids), "message": message}
+        self.updates.append(update)
+        return update
+
+    def photo(self, content: bytes, **options: object) -> dict:
+        """Фото (сжатое изображение): Telegram присылает несколько размеров."""
+        number = next(self._file_ids)
+        small = self.add_file(f"small{number}", b"thumbnail")
+        large = self.add_file(f"photo{number}", content)
+        sizes = [
+            {"file_id": small, "width": 90, "height": 90, "file_size": 9},
+            {"file_id": large, "width": 960, "height": 1280, "file_size": len(content)},
+        ]
+        return self.message(photo=sizes, **options)  # type: ignore[arg-type]
+
+    def file(
+        self,
+        content: bytes,
+        name: str | None = "check.jpg",
+        size: int | None = None,
+        **options: object,
+    ) -> dict:
+        """Файл («документ» в терминах Telegram). `size` подменяет заявленный размер."""
+        number = next(self._file_ids)
+        file_id = self.add_file(f"file{number}", content)
+        document: dict = {
+            "file_id": file_id,
+            "file_size": len(content) if size is None else size,
+        }
+        if name is not None:
+            document["file_name"] = name
+        return self.message(document=document, **options)  # type: ignore[arg-type]
 
     # Настройка ответов
 

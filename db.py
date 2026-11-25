@@ -1800,3 +1800,224 @@ def cancel_chat_notifications(
         (user_id, chat_id),
     )
     return cur.rowcount
+
+
+def fetch_telegram_link_by_telegram_id(
+    conn: psycopg.Connection, telegram_user_id: int
+) -> TelegramLink | None:
+    row = conn.execute(
+        f"SELECT {_LINK_COLUMNS} FROM telegram_links WHERE telegram_user_id = %s",
+        (telegram_user_id,),
+    ).fetchone()
+    return _link_of(row)
+
+
+def fetch_link_code_owner(conn: psycopg.Connection, code_hash: str) -> int | None:
+    """Чей действующий код. None, если кода нет или он просрочен."""
+    row = conn.execute(
+        "SELECT user_id FROM telegram_link_codes "
+        "WHERE code_hash = %s AND expires_at > now()",
+        (code_hash,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def pop_link_code(conn: psycopg.Connection, code_hash: str) -> int | None:
+    """Гасит действующий код: он срабатывает один раз. None, если его уже нет."""
+    row = conn.execute(
+        "DELETE FROM telegram_link_codes "
+        "WHERE code_hash = %s AND expires_at > now() RETURNING user_id",
+        (code_hash,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def save_telegram_link(
+    conn: psycopg.Connection,
+    *,
+    user_id: int,
+    telegram_user_id: int,
+    chat_id: int,
+    username: str | None,
+) -> None:
+    """Привязывает Telegram к аккаунту, заменяя прежнюю привязку аккаунта. Telegram,
+    занятый другим аккаунтом, нарушает уникальный индекс."""
+    conn.execute(
+        """
+        INSERT INTO telegram_links (user_id, telegram_user_id, chat_id, username)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (user_id) DO UPDATE
+        SET telegram_user_id = EXCLUDED.telegram_user_id,
+            chat_id = EXCLUDED.chat_id,
+            username = EXCLUDED.username,
+            linked_at = now()
+        """,
+        (user_id, telegram_user_id, chat_id, username),
+    )
+
+
+# Telegram: обновления бота и смещение long polling
+
+
+def is_update_processed(conn: psycopg.Connection, update_id: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM telegram_updates WHERE update_id = %s", (update_id,)
+    ).fetchone()
+    return row is not None
+
+
+def save_telegram_update(
+    conn: psycopg.Connection,
+    update_id: int,
+    chat_id: int,
+    media_group_id: str | None = None,
+) -> bool:
+    """Отмечает обновление обработанным. False, если оно уже отмечено: тогда вызывающий
+    код ничего не делает."""
+    cur = conn.execute(
+        """
+        INSERT INTO telegram_updates (update_id, chat_id, media_group_id)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (update_id) DO NOTHING
+        """,
+        (update_id, chat_id, media_group_id),
+    )
+    return cur.rowcount == 1
+
+
+def fetch_bot_offset(conn: psycopg.Connection) -> int | None:
+    """Последний update_id, после которого все обновления обработаны."""
+    row = conn.execute(
+        "SELECT last_update_id FROM telegram_state WHERE id = 1"
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def save_bot_offset(conn: psycopg.Connection, last_update_id: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO telegram_state (id, last_update_id) VALUES (1, %s)
+        ON CONFLICT (id) DO UPDATE
+        SET last_update_id = greatest(telegram_state.last_update_id,
+                                      EXCLUDED.last_update_id)
+        """,
+        (last_update_id,),
+    )
+
+
+# Outbox: исходящие сообщения Telegram
+
+
+@dataclass(frozen=True)
+class Notification:
+    id: int
+    user_id: int | None
+    document_id: int | None
+    kind: str
+    chat_id: int | None
+    reply_to_message_id: int | None
+    text: str | None
+    button_url: str | None
+    status: str
+    attempts: int
+    age_seconds: float
+
+
+_NOTIFICATION_COLUMNS = (
+    "id, user_id, document_id, kind, chat_id, reply_to_message_id, text, button_url, "
+    "status, attempts, extract(epoch FROM now() - created_at)::float"
+)
+
+
+def save_reply(
+    conn: psycopg.Connection,
+    *,
+    event_key: str,
+    user_id: int | None,
+    chat_id: int,
+    reply_to: int | None,
+    text: str,
+    link: str | None,
+    lease_seconds: int,
+) -> int | None:
+    """Ответ бота в outbox. Пока идёт аренда, отправитель worker его не берёт: бот
+    отправляет ответ сам. None, если такой ответ уже записан."""
+    row = conn.execute(
+        """
+        INSERT INTO notifications_outbox (
+            user_id, event_key, kind, chat_id, reply_to_message_id, text,
+            button_url, next_attempt_at
+        )
+        VALUES (%s, %s, 'reply', %s, %s, %s, %s, now() + make_interval(secs => %s))
+        ON CONFLICT (document_id, event_key) DO NOTHING
+        RETURNING id
+        """,
+        (user_id, event_key, chat_id, reply_to, text, link, lease_seconds),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def fetch_notification(
+    conn: psycopg.Connection, notification_id: int
+) -> Notification | None:
+    row = conn.execute(
+        f"SELECT {_NOTIFICATION_COLUMNS} FROM notifications_outbox WHERE id = %s",
+        (notification_id,),
+    ).fetchone()
+    return None if row is None else Notification(*row)
+
+
+def mark_notification_sent(conn: psycopg.Connection, notification_id: int) -> None:
+    """Сообщение ушло. Записывается и тогда, когда его тем временем отменили: в чат оно
+    уже доставлено."""
+    conn.execute(
+        """
+        UPDATE notifications_outbox
+        SET status = 'sent', attempts = attempts + 1, finished_at = now(),
+            last_error = NULL
+        WHERE id = %s
+        """,
+        (notification_id,),
+    )
+
+
+def close_notification(
+    conn: psycopg.Connection,
+    notification_id: int,
+    status: str,
+    error: str | None = None,
+    *,
+    count_attempt: bool = False,
+) -> bool:
+    """Закрывает ожидающее уведомление: недоставляемо, просрочено или отменено."""
+    cur = conn.execute(
+        """
+        UPDATE notifications_outbox
+        SET status = %s, last_error = %s, finished_at = now(),
+            attempts = attempts + %s
+        WHERE id = %s AND status = 'pending'
+        """,
+        (status, error, int(count_attempt), notification_id),
+    )
+    return cur.rowcount == 1
+
+
+def delay_notification(
+    conn: psycopg.Connection,
+    notification_id: int,
+    delay_seconds: float,
+    error: str | None = None,
+    *,
+    count_attempt: bool,
+) -> None:
+    """Переносит следующую попытку. Отменённое тем временем не оживляет."""
+    conn.execute(
+        """
+        UPDATE notifications_outbox
+        SET next_attempt_at = now() + make_interval(secs => %s),
+            attempts = attempts + %s,
+            last_error = %s
+        WHERE id = %s AND status = 'pending'
+        """,
+        (delay_seconds, int(count_attempt), error, notification_id),
+    )

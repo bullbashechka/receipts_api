@@ -2,8 +2,10 @@
 LLM и Telegram, хэшер паролей и зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
 
 import secrets
+import time
 from typing import Annotated
 
+import psycopg
 import redis
 from argon2 import PasswordHasher
 from fastapi import Depends, HTTPException
@@ -108,6 +110,26 @@ storage = Storage(
     secret_key=S3_SECRET_KEY,
     bucket=S3_BUCKET,
 )
+
+
+def wait_for_schema(timeout: float = 120.0) -> None:
+    """Миграции выполняет api при запуске: worker и bot ждут, пока появится таблица из
+    последней миграции."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with pool.connection() as conn:
+                ready = conn.execute(
+                    "SELECT 1 FROM information_schema.tables "
+                    "WHERE table_name = 'notifications_outbox'"
+                ).fetchone()
+            if ready is not None:
+                return
+        except psycopg.OperationalError:
+            pass
+        if time.monotonic() > deadline:
+            raise RuntimeError("схема базы не готова: миграции не выполнены")
+        time.sleep(2.0)
 
 
 def telegram_enabled() -> bool:

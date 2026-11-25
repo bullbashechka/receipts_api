@@ -13,9 +13,10 @@ import pytest
 import redis
 from alembic import command
 from alembic.config import Config
-from fakes import FakeLLM, FakeLuna6
+from fakes import FakeLLM, FakeLuna6, FakeTelegram
 from fastapi.testclient import TestClient
 
+import deps
 from api import app
 from config import DATABASE_URL, REDIS_URL
 from deps import job_queue, storage
@@ -76,6 +77,14 @@ def fake_llm(monkeypatch) -> FakeLLM:
 
     fake = FakeLLM()
     monkeypatch.setattr(worker, "llm_client", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def fake_telegram(monkeypatch) -> FakeTelegram:
+    """Bot API подменён целиком: настоящих запросов в Telegram тесты не делают."""
+    fake = FakeTelegram()
+    monkeypatch.setattr(deps, "telegram_client", fake.client())
     return fake
 
 
