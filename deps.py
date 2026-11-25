@@ -1,5 +1,5 @@
-"""Общие объекты приложения: пул соединений с БД, хранилище файлов, очередь, клиенты luna6 и
-LLM, хэшер паролей и зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
+"""Общие объекты приложения: пул соединений с БД, хранилище файлов, очередь, клиенты luna6,
+LLM и Telegram, хэшер паролей и зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
 
 import secrets
 from typing import Annotated
@@ -29,6 +29,8 @@ from config import (
     S3_BUCKET,
     S3_ENDPOINT_URL,
     S3_SECRET_KEY,
+    TELEGRAM_API_URL,
+    TELEGRAM_BOT_TOKEN,
 )
 from jobs import JobQueue
 from llm import LLMClient
@@ -37,6 +39,7 @@ from luna6 import Luna6Client
 from resilience import CircuitBreaker
 from security import TokenInfoError, decode_token
 from storage import Storage
+from telegram import TelegramClient
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -88,6 +91,16 @@ llm_client = LLMClient(
 )
 
 parse_cache = ParseCache(job_queue.client)
+
+# Telegram Bot API: ответы бота и уведомления о документах идут через один автомат защиты
+# (PRD §7.4). Без токена клиент выключен.
+telegram_breaker = CircuitBreaker("telegram", client=job_queue.client)
+
+telegram_client = TelegramClient(
+    token=TELEGRAM_BOT_TOKEN,
+    base_url=TELEGRAM_API_URL,
+    breaker=telegram_breaker,
+)
 
 storage = Storage(
     endpoint_url=S3_ENDPOINT_URL,

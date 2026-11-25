@@ -1,11 +1,17 @@
-"""Подмены внешних сервисов распознавания для тестов: luna6 и OpenAI не вызываются, ответы
-задаёт тест."""
+"""Подмены внешних сервисов для тестов: luna6, OpenAI и Telegram Bot API не вызываются,
+ответы задаёт тест."""
 
+import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+
+import httpx
 
 import llm as llm_module
 from llm import Classification, Extraction, LLMError
 from luna6 import Luna6Error
+from resilience import CircuitBreaker
+from telegram import TelegramClient
 
 # Нейтральный текст страницы: у него нет признаков ни чека, ни накладной.
 NEUTRAL_TEXT = "Тестовая страница"
@@ -100,3 +106,149 @@ class FakeLLM:
 
     def says_type(self, doc_type: str, confidence: float = 0.9) -> None:
         self.classification = Classification(doc_type, confidence)
+
+
+@dataclass
+class SentMessage:
+    chat_id: int
+    text: str
+    reply_to: int | None
+    button_url: str | None
+
+
+class FakeTelegram:
+    """Bot API целиком в памяти: очередь обновлений, файлы и журнал отправленного.
+    `client()` даёт настоящий `TelegramClient`, обращающийся к этой подмене."""
+
+    token = "123456:test-token-for-pytest"
+
+    def __init__(self) -> None:
+        self.updates: list[dict] = []
+        self.files: dict[str, bytes] = {}
+        self.sent: list[SentMessage] = []
+        self.calls: list[tuple[str, dict]] = []
+        # Метод или «download» -> очередь ответов, которые уйдут вместо настоящих.
+        self.failures: dict[str, list[httpx.Response | Exception]] = {}
+        self.reject_buttons = False
+        # Выполняется на каждый sendMessage до записи: тесты останавливают отправку.
+        self.on_send: Callable[[dict], None] = lambda body: None
+
+    def client(self, breaker: CircuitBreaker | None = None) -> TelegramClient:
+        return TelegramClient(
+            token=self.token,
+            base_url="https://telegram.test",
+            breaker=breaker,
+            transport=httpx.MockTransport(self._handle),
+            sleep=lambda seconds: None,
+        )
+
+    # Настройка ответов
+
+    def add_file(self, file_id: str, content: bytes) -> str:
+        self.files[file_id] = content
+        return file_id
+
+    def fail(
+        self, method: str, answer: httpx.Response | Exception, times: int = 1
+    ) -> None:
+        self.failures.setdefault(method, []).extend([answer] * times)
+
+    def refuse(
+        self, method: str, status: int, description: str, times: int = 1, **extra: int
+    ) -> None:
+        body: dict = {"ok": False, "error_code": status, "description": description}
+        if extra:
+            body["parameters"] = extra
+        self.fail(method, httpx.Response(status, json=body), times)
+
+    def down(self, method: str = "sendMessage", times: int = 1000) -> None:
+        self.fail(method, httpx.ConnectError("Telegram недоступен"), times)
+
+    def restore(self) -> None:
+        self.failures.clear()
+
+    # Что получил Telegram
+
+    def texts(self, chat_id: int | None = None) -> list[str]:
+        return [m.text for m in self.sent if chat_id in (None, m.chat_id)]
+
+    def count(self, method: str) -> int:
+        return sum(1 for name, _ in self.calls if name == method)
+
+    # Сам Bot API
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.startswith(f"/file/bot{self.token}/"):
+            method, body = "download", {"file_path": path.rsplit("/", 1)[-1]}
+        else:
+            assert path.startswith(f"/bot{self.token}/"), path
+            method = path.rsplit("/", 1)[-1]
+            body = json.loads(request.content)
+        self.calls.append((method, body))
+
+        queued = self.failures.get(method)
+        if queued:
+            answer = queued.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+        if method == "download":
+            return httpx.Response(200, content=self.files[body["file_path"]])
+        return getattr(self, f"_{method}")(body)
+
+    @staticmethod
+    def _ok(result: object) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "result": result})
+
+    def _getUpdates(self, body: dict) -> httpx.Response:
+        offset = body.get("offset")
+        if offset is not None:
+            # Как настоящий Telegram: смещение подтверждает всё, что раньше него.
+            self.updates = [u for u in self.updates if u["update_id"] >= offset]
+        return self._ok(list(self.updates))
+
+    def _getFile(self, body: dict) -> httpx.Response:
+        file_id = body["file_id"]
+        if file_id not in self.files:
+            return httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error_code": 400,
+                    "description": "Bad Request: invalid file_id",
+                },
+            )
+        return self._ok(
+            {
+                "file_id": file_id,
+                "file_path": f"docs/{file_id}",
+                "file_size": len(self.files[file_id]),
+            }
+        )
+
+    def _sendMessage(self, body: dict) -> httpx.Response:
+        self.on_send(body)
+        button = None
+        if "reply_markup" in body:
+            button = body["reply_markup"]["inline_keyboard"][0][0]["url"]
+            if self.reject_buttons:
+                return httpx.Response(
+                    400,
+                    json={
+                        "ok": False,
+                        "error_code": 400,
+                        "description": "Bad Request: inline keyboard button URL is "
+                        "invalid",
+                    },
+                )
+        self.sent.append(
+            SentMessage(
+                chat_id=body["chat_id"],
+                text=body["text"],
+                reply_to=body.get("reply_parameters", {}).get("message_id"),
+                button_url=button,
+            )
+        )
+        return self._ok({"message_id": 1000 + len(self.sent)})
