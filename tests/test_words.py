@@ -66,6 +66,20 @@ def test_quantity_without_currency_is_a_whole_number(text, expected):
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("одна целая пять десятых", "1.5"),
+        ("три целых сто двадцать пять тысячных", "3.125"),
+        ("тоқсан екі бүтін оннан бес", "92.5"),
+        ("екі бүтін жүзден жиырма бес", "2.25"),
+    ],
+    ids=["one-and-a-half", "thousandths", "kazakh-tenths", "kazakh-hundredths"],
+)
+def test_fractional_quantity(text, expected):
+    assert parse_words(text) == Decimal(expected)
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "",
@@ -80,6 +94,10 @@ def test_quantity_without_currency_is_a_whole_number(text, expected):
         "00 тиын",
         "сто тиын",
         "сто тенге пятьдесят тиын двадцать",
+        "две целых двенадцать десятых",
+        "две целых пять",
+        "пять десятых",
+        "две целых пять десятых тенге",
     ],
     ids=[
         "empty",
@@ -94,6 +112,10 @@ def test_quantity_without_currency_is_a_whole_number(text, expected):
         "tiyn-without-tenge",
         "tiyn-as-main-part",
         "trailing-words",
+        "numerator-not-below-denominator",
+        "fraction-without-denominator",
+        "fraction-without-whole-part",
+        "fraction-of-money",
     ],
 )
 def test_text_that_does_not_parse_is_an_error(text):

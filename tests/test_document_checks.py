@@ -381,8 +381,9 @@ def test_date_range_allows_tomorrow_but_not_the_day_after(make_document):
         ("Сто двадцать тысяч тенге 00 тиын", "121000", "failed"),
         ("жүз жиырма мың теңге", "120000", "passed"),
         ("абракадабра", "120000", "failed"),
+        ("Сто двадцать тысяч тенге 00 тыйын", "120000", "passed"),
     ],
-    ids=["match", "mismatch", "kazakh", "not-parsable"],
+    ids=["match", "mismatch", "kazakh", "not-parsable", "tyiyn-spelling"],
 )
 def test_z2_amount_in_words(make_document, words, total, result):
     document = make_z2(
@@ -405,6 +406,21 @@ def test_z2_quantity_in_words(make_document, total_qty, result):
     document = make_z2(
         make_document, qty_in_words="Десять", total_qty_released=total_qty
     )
+
+    assert checks_of(document)["WORDS_MATCH"]["result"] == result
+
+
+@pytest.mark.parametrize(
+    ("words", "total_qty", "result"),
+    [
+        ("Девяносто две целых пять десятых", "92.5", "passed"),
+        ("Две тысячи сто тринадцать целых двадцать пять сотых", "2113.25", "passed"),
+        ("Девяносто две целых пять десятых", "92", "failed"),
+    ],
+    ids=["tenths", "hundredths", "mismatch"],
+)
+def test_z2_fractional_quantity_in_words(make_document, words, total_qty, result):
+    document = make_z2(make_document, qty_in_words=words, total_qty_released=total_qty)
 
     assert checks_of(document)["WORDS_MATCH"]["result"] == result
 
