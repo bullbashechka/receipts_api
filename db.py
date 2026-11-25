@@ -1733,3 +1733,70 @@ def fetch_document_stats(
         rows = cur.fetchall()
 
     return aggregate_expenses(rows)
+
+
+# Telegram: привязка, коды и отмена уведомлений (этап 6)
+
+
+@dataclass(frozen=True)
+class TelegramLink:
+    user_id: int
+    telegram_user_id: int
+    chat_id: int
+    username: str | None
+    linked_at: datetime
+
+
+_LINK_COLUMNS = "user_id, telegram_user_id, chat_id, username, linked_at"
+
+
+def _link_of(row: tuple | None) -> TelegramLink | None:
+    return None if row is None else TelegramLink(*row)
+
+
+def save_link_code(
+    conn: psycopg.Connection, user_id: int, code_hash: str, lifetime_minutes: int
+) -> datetime:
+    """Новый код привязки пользователя заменяет прежний. Возвращает срок действия."""
+    row = conn.execute(
+        """
+        INSERT INTO telegram_link_codes (code_hash, user_id, expires_at)
+        VALUES (%s, %s, now() + make_interval(mins => %s))
+        ON CONFLICT (user_id) DO UPDATE
+        SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at
+        RETURNING expires_at
+        """,
+        (code_hash, user_id, lifetime_minutes),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("код привязки не сохранён")
+    return row[0]
+
+
+def fetch_telegram_link(conn: psycopg.Connection, user_id: int) -> TelegramLink | None:
+    row = conn.execute(
+        f"SELECT {_LINK_COLUMNS} FROM telegram_links WHERE user_id = %s", (user_id,)
+    ).fetchone()
+    return _link_of(row)
+
+
+def delete_telegram_link(conn: psycopg.Connection, user_id: int) -> TelegramLink | None:
+    row = conn.execute(
+        f"DELETE FROM telegram_links WHERE user_id = %s RETURNING {_LINK_COLUMNS}",
+        (user_id,),
+    ).fetchone()
+    return _link_of(row)
+
+
+def cancel_chat_notifications(
+    conn: psycopg.Connection, user_id: int, chat_id: int
+) -> int:
+    """Отменяет неотправленные уведомления пользователя и ответы в его чат."""
+    cur = conn.execute(
+        """
+        UPDATE notifications_outbox SET status = 'cancelled', finished_at = now()
+        WHERE status = 'pending' AND (user_id = %s OR chat_id = %s)
+        """,
+        (user_id, chat_id),
+    )
+    return cur.rowcount

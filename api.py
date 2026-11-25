@@ -23,6 +23,7 @@ from routers import (
     uploads,
     vat_rates,
 )
+from routers.telegram import router as telegram_router
 from storage import StorageUnavailableError
 from ui import mount_ui
 from ui import router as ui_router
@@ -64,6 +65,7 @@ app.include_router(uploads.router)
 app.include_router(exports.router)
 app.include_router(files.router)
 app.include_router(vat_rates.router)
+app.include_router(telegram_router)
 
 # Раздача каталога static/ подключается последней: маршруты API имеют приоритет.
 mount_ui(app)

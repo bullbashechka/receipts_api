@@ -278,6 +278,9 @@ def test_register_same_mail(client: TestClient, payload):
         ),
         pytest.param("GET", "/documents/1/export.xlsx", None, id="export_document"),
         pytest.param("GET", "/exports/registry.xlsx", None, id="export_registry"),
+        pytest.param("POST", "/telegram/link-code", None, id="telegram_link_code"),
+        pytest.param("GET", "/telegram/link", None, id="telegram_link_state"),
+        pytest.param("DELETE", "/telegram/link", None, id="telegram_unlink"),
     ],
 )
 def test_no_token(client: TestClient, method, path, body):

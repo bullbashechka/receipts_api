@@ -110,6 +110,11 @@ storage = Storage(
 )
 
 
+def telegram_enabled() -> bool:
+    """Настроен ли Telegram-бот (задан токен)."""
+    return telegram_client.enabled
+
+
 def get_current_user_id(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
 ) -> int:

@@ -7,6 +7,7 @@
 
 from fastapi import APIRouter
 
+import deps
 from checks import CHECK_NAMES
 from config import APP_TIMEZONE, CONFIDENCE_THRESHOLD
 from documents import (
@@ -79,4 +80,5 @@ def get_meta() -> MetaOut:
             )
             for doc_type in HEADER_GROUPS
         },
+        telegram_enabled=deps.telegram_enabled(),
     )

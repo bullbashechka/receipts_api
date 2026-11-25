@@ -377,6 +377,21 @@ class MetaOut(BaseModel):
     # Название проверки по коду (для пройденных проверок, у которых нет текста).
     checks: dict[str, str]
     document_types: dict[str, MetaDocumentTypeOut]
+    # Настроен ли Telegram-бот: без него подключение в интерфейсе скрыто.
+    telegram_enabled: bool
+
+
+class TelegramLinkCodeOut(BaseModel):
+    # Ссылка t.me/<бот>?start=<код>, срок действия и QR-код этой ссылки (data:).
+    deep_link: str
+    expires_at: datetime
+    qr: str
+
+
+class TelegramLinkOut(BaseModel):
+    linked: bool
+    telegram_username: str | None = None
+    linked_at: datetime | None = None
 
 
 class SummaryOut(BaseModel):
