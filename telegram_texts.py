@@ -14,7 +14,7 @@ from amounts import format_date
 from config import WEB_APP_BASE_URL
 from documents import STATUS_NAMES, Status
 from excel import TYPE_NAMES
-from intake import MAX_FILE_BYTES
+from intake import ERROR_STORAGE, MAX_FILE_BYTES
 from models import DocumentOut
 
 UNKNOWN_TYPE = "Тип не определён"
@@ -36,6 +36,15 @@ LINK_TAKEN = (
 LINK_MOVED = "Аккаунт подключён к другому Telegram, этот чат отключён"
 INTERNAL_FAILURE = "Не удалось обработать сообщение, отправьте его ещё раз"
 NO_DOCUMENTS = "Пока нет документов. Отправьте фото или файл чека или накладной."
+ACCEPTED = "Документ принят, распознаю…"
+DUPLICATE = "Этот документ уже загружен"
+DOWNLOAD_FAILED = "Не удалось получить файл из Telegram, отправьте его ещё раз"
+STORAGE_UNAVAILABLE = (
+    "Хранилище временно недоступно, отправьте документ ещё раз через несколько минут"
+)
+_RETRY_HINT = (
+    "Он в статусе «ошибка обработки»: нажмите «Распознать заново» в веб-приложении."
+)
 
 _ABOUT = (
     "Это бот для чеков и накладных: отправьте фото или файл, и я распознаю документ и "
@@ -114,6 +123,22 @@ def help_text() -> str:
         "Проверка и подтверждение документов в веб-приложении: "
         f"{html.escape(web_url(), quote=False)}"
     )
+
+
+def duplicate(document_status: str | None) -> str:
+    """Ответ на файл, который уже загружен. Ссылку на документ добавляет отправитель."""
+    if document_status == Status.FAILED:
+        return f"{DUPLICATE}. {_RETRY_HINT}"
+    return DUPLICATE
+
+
+def rejected(error: str) -> str:
+    """Ответ на непринятый файл: причина и допустимые форматы."""
+    if error == ERROR_STORAGE:
+        return STORAGE_UNAVAILABLE
+    if error == DOWNLOAD_FAILED:
+        return DOWNLOAD_FAILED
+    return f"{html.escape(error, quote=False)}. Допустимые форматы: {_FORMATS}"
 
 
 def _link_line(url: str) -> str:

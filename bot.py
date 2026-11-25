@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import FrameType
 from typing import Any, TypeGuard
@@ -43,8 +44,20 @@ from db import (
     save_telegram_update,
 )
 from deps import job_queue, pool, wait_for_schema
-from logging_setup import reset_log_context, setup_logging, start_log_context
-from telegram import TELEGRAM_FAILURES
+from intake import (
+    ERROR_TOO_BIG,
+    MAX_FILE_BYTES,
+    AcceptResult,
+    accept_file,
+    enqueue_created,
+)
+from logging_setup import (
+    bind_log_context,
+    reset_log_context,
+    setup_logging,
+    start_log_context,
+)
+from telegram import TELEGRAM_FAILURES, FileTooLargeError
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +73,15 @@ NOTICE_PERIOD = 60
 STATUS_COUNT = 5
 
 Message = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Attachment:
+    """Файл сообщения: фото или «документ» Telegram. У фото имени нет."""
+
+    file_id: str
+    file_size: int | None
+    file_name: str | None
 
 
 def jitter() -> float:
@@ -91,6 +113,8 @@ class Chat:
         self.chat_id: int = message["chat"]["id"]
         self.message_id: int | None = message.get("message_id")
         self.queued: list[int] = []
+        # Принятые файлы: их задания ставятся в очередь после коммита.
+        self.accepted: list[AcceptResult] = []
 
     def reply(
         self,
@@ -217,7 +241,96 @@ class Bot:
             self._watermark = watermark
             return
 
+        if message["chat"].get("type") == "private":
+            attachment = _attachment_of(message)
+            if attachment is not None:
+                with pool.connection() as conn:
+                    link = fetch_telegram_link_by_telegram_id(
+                        conn, message["from"]["id"]
+                    )
+                if link is not None:
+                    self._receive(update_id, message, attachment)
+                    return
+
         self._commit(update_id, message, self._answer)
+
+    def _receive(
+        self, update_id: int, message: Message, attachment: Attachment
+    ) -> None:
+        """Скачивает файл (вне транзакции) и принимает его."""
+        content = self._download(attachment)
+
+        def accept(chat: Chat, message: Message) -> None:
+            # Пока файл скачивался, Telegram могли отключить или подключить к другому.
+            link = fetch_telegram_link_by_telegram_id(chat.conn, message["from"]["id"])
+            if link is None:
+                if self._may_notify(chat.chat_id):
+                    chat.reply(telegram_texts.instruction())
+                return
+            self._accept(chat, link, attachment, content)
+
+        self._commit(update_id, message, accept)
+
+    def _download(self, attachment: Attachment) -> bytes | AcceptResult:
+        """Содержимое файла или отказ, если получить его нельзя."""
+        name = attachment.file_name or ""
+        too_big = AcceptResult(filename=name, result="rejected", error=ERROR_TOO_BIG)
+        if attachment.file_size is not None and attachment.file_size > MAX_FILE_BYTES:
+            return too_big
+
+        try:
+            return deps.telegram_client.fetch_file(
+                attachment.file_id, limit=MAX_FILE_BYTES
+            )
+        except FileTooLargeError:
+            return too_big
+        except TELEGRAM_FAILURES as error:
+            logger.warning(
+                "файл не получен из Telegram",
+                extra={
+                    "external_service": "telegram",
+                    "stage": "download",
+                    "error": type(error).__name__,
+                },
+            )
+            return AcceptResult(
+                filename=name,
+                result="rejected",
+                error=telegram_texts.DOWNLOAD_FAILED,
+            )
+
+    def _accept(
+        self,
+        chat: Chat,
+        link: TelegramLink,
+        attachment: Attachment,
+        content: bytes | AcceptResult,
+    ) -> None:
+        bind_log_context(user_id=link.user_id)
+        if isinstance(content, AcceptResult):
+            result = content
+        else:
+            result = accept_file(
+                chat.conn,
+                user_id=link.user_id,
+                filename=attachment.file_name or "",
+                content=content,
+                source="telegram",
+            )
+
+        if result.result == "created":
+            chat.accepted.append(result)
+            chat.reply(telegram_texts.ACCEPTED, user_id=link.user_id)
+        elif result.result == "duplicate" and result.document_id is not None:
+            chat.reply(
+                telegram_texts.duplicate(result.document_status),
+                user_id=link.user_id,
+                link=telegram_texts.document_url(result.document_id),
+            )
+        else:
+            chat.reply(
+                telegram_texts.rejected(result.error or ""), user_id=link.user_id
+            )
 
     def _commit(
         self,
@@ -235,6 +348,8 @@ class Bot:
             watermark = self._save_offset(conn, update_id)
         self._watermark = watermark
 
+        # Транзакция зафиксирована: worker увидит принятый документ.
+        enqueue_created(chat.accepted)
         for notification in chat.queued:
             notifications.send_reply_now(notification)
 
@@ -336,6 +451,27 @@ class Bot:
 
 def _is_message(message: object) -> TypeGuard[Message]:
     return isinstance(message, dict) and "chat" in message and "from" in message
+
+
+def _attachment_of(message: Message) -> Attachment | None:
+    photo = message.get("photo")
+    if photo:
+        # Telegram присылает несколько размеров: берётся самый большой.
+        largest = max(
+            photo,
+            key=lambda size: (
+                size.get("width", 0) * size.get("height", 0),
+                size.get("file_size", 0),
+            ),
+        )
+        return Attachment(largest["file_id"], largest.get("file_size"), None)
+
+    document = message.get("document")
+    if document:
+        return Attachment(
+            document["file_id"], document.get("file_size"), document.get("file_name")
+        )
+    return None
 
 
 def _parse_command(text: str | None) -> tuple[str | None, str]:
