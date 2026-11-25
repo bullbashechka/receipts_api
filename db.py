@@ -1923,10 +1923,21 @@ class Notification:
     age_seconds: float
 
 
-_NOTIFICATION_COLUMNS = (
-    "id, user_id, document_id, kind, chat_id, reply_to_message_id, text, button_url, "
-    "status, attempts, extract(epoch FROM now() - created_at)::float"
+_NOTIFICATION_NAMES = (
+    "id",
+    "user_id",
+    "document_id",
+    "kind",
+    "chat_id",
+    "reply_to_message_id",
+    "text",
+    "button_url",
+    "status",
+    "attempts",
 )
+# Возраст в секундах по часам базы: последнее поле Notification.
+_AGE = "extract(epoch FROM now() - {prefix}created_at)::float"
+_NOTIFICATION_COLUMNS = f"{', '.join(_NOTIFICATION_NAMES)}, {_AGE.format(prefix='')}"
 
 
 def save_reply(
@@ -2093,3 +2104,32 @@ def cancel_document_notifications(conn: psycopg.Connection, document_id: int) ->
         """,
         (document_id,),
     )
+
+
+def claim_due_notifications(
+    conn: psycopg.Connection, limit: int, lease_seconds: int
+) -> list[Notification]:
+    """Берёт уведомления, время которых пришло: сдвигает следующую попытку на срок аренды,
+    и пока он идёт, другой отправитель их не видит. Захваченные другой транзакцией строки
+    пропускаются (SKIP LOCKED)."""
+    # CTE с MATERIALIZED выбирает строки один раз: подзапрос в WHERE с LIMIT и SKIP
+    # LOCKED планировщик может выполнить повторно и захватить больше строк.
+    columns = ", ".join(f"n.{name}" for name in _NOTIFICATION_NAMES)
+    rows = conn.execute(
+        f"""
+        WITH due AS MATERIALIZED (
+            SELECT id FROM notifications_outbox
+            WHERE status = 'pending' AND next_attempt_at <= now()
+            ORDER BY next_attempt_at, id
+            LIMIT %s
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE notifications_outbox AS n
+        SET next_attempt_at = now() + make_interval(secs => %s)
+        FROM due
+        WHERE n.id = due.id
+        RETURNING {columns}, {_AGE.format(prefix="n.")}
+        """,
+        (limit, lease_seconds),
+    ).fetchall()
+    return sorted((Notification(*row) for row in rows), key=lambda item: item.id)

@@ -7,16 +7,17 @@
 
 import html
 import ipaddress
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from urllib.parse import urlsplit
 
-from amounts import format_date
-from config import WEB_APP_BASE_URL
+from amounts import format_date, format_money
+from config import CONFIDENCE_THRESHOLD, WEB_APP_BASE_URL
 from documents import STATUS_NAMES, Status
 from excel import TYPE_NAMES
 from intake import ERROR_STORAGE, MAX_FILE_BYTES
-from models import DocumentOut
+from models import DocumentOut, FieldValueOut
 
 UNKNOWN_TYPE = "Тип не определён"
 EMPTY = "—"
@@ -201,6 +202,90 @@ def album(entries: Sequence[AlbumEntry]) -> str:
             parts.append(f"Допустимые форматы: {_FORMATS}")
 
     return "\n\n".join(parts)
+
+
+_FAILURE_PREFIX = "Не удалось обработать документ"
+_RETAKE = (
+    "Переснимите документ: ровно, при хорошем освещении, весь лист в кадре, — и "
+    "отправьте снова"
+)
+_FALLBACK = "Распознано в резервном режиме, проверьте все поля"
+_FILE_ADVICE = (
+    "Совет: отправьте документ файлом (скрепка → «Файл»), а не фото: так Telegram не "
+    "сжимает снимок и распознавание точнее."
+)
+_PARTY = {"receipt": "Продавец", "z2": "Поставщик"}
+
+
+def result_message(document: DocumentOut) -> str:
+    """Сводка о документе в статусе «требует проверки» или сообщение об ошибке обработки.
+    Ссылку на карточку добавляет отправитель."""
+    if document.status == Status.FAILED:
+        return _failure(document)
+    return _summary(document)
+
+
+def _failure(document: DocumentOut) -> str:
+    reason = (document.failure_reason or "неизвестная причина").rstrip(".")
+    if reason.startswith(_FAILURE_PREFIX):
+        # Сбой наших сервисов: причина уже говорит, что делать, снимок ни при чём.
+        return html.escape(reason, quote=False)
+    return f"{_FAILURE_PREFIX}: {html.escape(reason, quote=False)}. {_RETAKE}"
+
+
+def _summary(document: DocumentOut) -> str:
+    lines = [f"<b>{type_name(document.type)}</b>"]
+    if document.type == "unknown":
+        lines.append("Тип документа не определён, выберите его в веб-приложении")
+    else:
+        registry = document.registry
+        day = format_date(registry.doc_date) if registry.doc_date else EMPTY
+        party = _value(registry.counterparty_name)
+        if registry.counterparty_bin:
+            party += f" (БИН/ИИН {_value(registry.counterparty_bin)})"
+        lines += [
+            f"Номер: {_value(registry.doc_number)}",
+            f"Дата: {day}",
+            f"{_PARTY[document.type]}: {party}",
+            f"Итог: {_money(registry.total)}",
+            f"НДС: {_money(registry.vat_total)}",
+            f"Строк: {len(document.lines)}",
+            f"Полей для проверки: {len(_fields_to_review(document))}",
+        ]
+    lines.append(f"Статус: {STATUS_NAMES[document.status]}")
+
+    if document.fallback_ocr or document.fallback_parse:
+        lines.append(_FALLBACK)
+    # Сжатое фото из Telegram приходит без имени файла.
+    if document.file_name is None and any(page.warnings for page in document.pages):
+        lines.append(_FILE_ADVICE)
+    return "\n".join(lines)
+
+
+def _money(value: Decimal | None) -> str:
+    return EMPTY if value is None else format_money(value)
+
+
+def _fields_to_review(document: DocumentOut) -> set[str]:
+    """Поля с уверенностью ниже порога (кроме категории) и поля непройденных проверок."""
+
+    def doubtful(prefix: str, fields: Mapping[str, FieldValueOut]) -> set[str]:
+        return {
+            f"{prefix}.{code}"
+            for code, item in fields.items()
+            if code != "category_id"
+            and item.value is not None
+            and item.confidence is not None
+            and item.confidence < CONFIDENCE_THRESHOLD
+        }
+
+    paths = doubtful("fields", document.fields)
+    for line in document.lines:
+        paths |= doubtful(f"lines[{line.position}]", line.fields)
+    for check in document.checks:
+        if check.result == "failed":
+            paths |= set(check.fields)
+    return paths
 
 
 def _link_line(url: str) -> str:

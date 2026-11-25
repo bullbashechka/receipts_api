@@ -30,6 +30,7 @@ import redis
 from botocore.exceptions import ClientError
 
 import maintenance
+import notifications
 import pipeline
 from config import LOG_LEVEL, WORKER_CONCURRENCY
 from db import (
@@ -314,7 +315,7 @@ class Worker:
         """Перестаёт брать задания; текущие дорабатываются (до STOP_TIMEOUT)."""
         self._stopping.set()
 
-    def _every(self, interval: float, action: Callable[[], None], what: str) -> None:
+    def _every(self, interval: float, action: Callable[[], object], what: str) -> None:
         while not self._stopping.wait(interval):
             try:
                 action()
@@ -369,6 +370,15 @@ class Worker:
                     maintenance.REQUEUE_INTERVAL,
                     maintenance.requeue_stale,
                     "возврат зависших документов",
+                ),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._every,
+                args=(
+                    notifications.SEND_INTERVAL,
+                    notifications.send_due,
+                    "отправка уведомлений",
                 ),
                 daemon=True,
             ),
@@ -434,7 +444,7 @@ def _log_failure(future: "Future[None]") -> None:
 def main() -> int:
     setup_logging(service="worker", level=LOG_LEVEL)
     # Потоки заданий и служебные потоки берут соединения из общего пула.
-    pool.resize(min_size=1, max_size=WORKER_CONCURRENCY + 6)
+    pool.resize(min_size=1, max_size=WORKER_CONCURRENCY + 7)
     pool.open(wait=True, timeout=60)
     wait_for_schema()
 
