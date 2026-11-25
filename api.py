@@ -1,11 +1,13 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 
 from config import LOG_LEVEL
 from deps import pool, storage
+from limits import RateLimited
 from logging_setup import setup_logging
 from middleware import (
     BodyLimitMiddleware,
@@ -47,6 +49,16 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(RateLimited)
+def rate_limited(request: Request, error: RateLimited) -> JSONResponse:
+    return JSONResponse(
+        {"detail": error.detail},
+        status_code=429,
+        headers={"Retry-After": str(error.retry_after)},
+    )
+
 
 # Порядок важен: добавленный позже оказывается снаружи, поэтому отказ по размеру тела
 # тоже получает идентификатор запроса и запись в журнале.
