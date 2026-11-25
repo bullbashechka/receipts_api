@@ -16,13 +16,6 @@ from alembic.config import Config
 from fakes import FakeLLM, FakeLuna6, FakeTelegram
 from fastapi.testclient import TestClient
 
-# Хуки отчёта о тестах отказов подключаются тем, что импортированы в conftest.
-from scenarios import (  # noqa: F401
-    pytest_addoption,
-    pytest_runtest_makereport,
-    pytest_sessionfinish,
-)
-
 import deps
 from api import app
 from config import DATABASE_URL, REDIS_URL
