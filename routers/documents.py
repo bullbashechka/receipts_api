@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime
 
+import limits
 from config import APP_TZ
 from db import (
     RegistryFilter,
@@ -644,8 +645,14 @@ _ACTION_RESPONSES: dict[int | str, dict[str, Any]] = {
     409: {"description": "карточка устарела или действие недоступно в этом статусе"},
 }
 
+# Действия, после которых документ снова идёт на распознавание.
+_RECOGNITION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    **_ACTION_RESPONSES,
+    429: {"description": "превышен лимит повторного распознавания или очередь полна"},
+}
 
-@router.post("/documents/{document_id}/type", responses=_ACTION_RESPONSES)
+
+@router.post("/documents/{document_id}/type", responses=_RECOGNITION_RESPONSES)
 def choose_document_type(
     document_id: int,
     body: TypeIn,
@@ -665,6 +672,9 @@ def choose_document_type(
             return _reread(conn, document_id, user_id)
 
         queued = change_type(conn=conn, document_id=document_id, new_type=body.type)
+        if queued:
+            # Отказ откатывает транзакцию вместе со сменой типа.
+            limits.ensure_room(conn, user_id, excluding=document_id)
 
         save_audit(
             conn=conn,
@@ -735,7 +745,7 @@ def _requeue(user_id: int, document_id: int) -> None:
     job_queue.enqueue(document_id)
 
 
-@router.post("/documents/{document_id}/reprocess", responses=_ACTION_RESPONSES)
+@router.post("/documents/{document_id}/reprocess", responses=_RECOGNITION_RESPONSES)
 def reprocess_document(
     document_id: int,
     body: ActionIn,
@@ -753,6 +763,7 @@ def reprocess_document(
         if state.status not in (Status.NEEDS_REVIEW, Status.FAILED):
             raise _refuse_status(state)
 
+        limits.ensure_room(conn, user_id)
         _restart(conn, state, document_id, user_id)
         document = _reread(conn, document_id, user_id)
 

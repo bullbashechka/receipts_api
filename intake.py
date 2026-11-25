@@ -231,6 +231,11 @@ def accept_file(
         return _duplicate(filename, found)
 
     try:
+        limits.ensure_room(conn, user_id)
+    except limits.RateLimited as error:
+        return _rejected(filename, error.detail, error.retry_after)
+
+    try:
         limits.take(limits.UPLOADS, user_id)
     except limits.RateLimited as error:
         return _rejected(filename, ERROR_UPLOAD_LIMIT, error.retry_after)

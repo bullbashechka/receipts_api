@@ -1407,6 +1407,19 @@ def fetch_degraded_document_ids(conn: psycopg.Connection, user_id: int) -> list[
         return [row[0] for row in cur.fetchall()]
 
 
+def count_documents_in_progress(
+    conn: psycopg.Connection, user_id: int, excluding: int | None = None
+) -> int:
+    """Сколько документов пользователя ждут распознавания или распознаются. excluding это
+    документ, которого считать не нужно."""
+    row = conn.execute(
+        "SELECT count(*) FROM documents WHERE user_id = %s "
+        "AND status IN ('uploaded', 'processing') AND id IS DISTINCT FROM %s",
+        (user_id, excluding),
+    ).fetchone()
+    return row[0] if row else 0
+
+
 def fetch_summary(
     conn: psycopg.Connection,
     user_id: int,

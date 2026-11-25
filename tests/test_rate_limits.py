@@ -256,6 +256,92 @@ def test_a_file_the_storage_did_not_take_does_not_spend_the_upload_limit(
     assert outcomes(upload(client, jpeg(70), jpeg(71))) == ["created", "created"]
 
 
+# ---------- Не больше 200 документов в обработке ----------
+
+IN_PROGRESS_TEXT = (
+    "Слишком много документов в обработке. Дождитесь, пока распознаются уже "
+    "отправленные"
+)
+
+
+@pytest.fixture
+def waiting(client: TestClient, sql):
+    """Кладёт в базу документы пользователя, ждущие распознавания."""
+
+    def _insert(count: int, status: str = "uploaded", user_id: int | None = None):
+        owner = user_id or client.get("/me").json()["id"]
+        sql(
+            "INSERT INTO documents (user_id, type, status, source) "
+            "SELECT %s, 'unknown', %s, 'web' FROM generate_series(1, %s)",
+            (owner, status, count),
+        )
+
+    return _insert
+
+
+def test_two_hundred_documents_in_progress_stop_the_upload(client: TestClient, waiting):
+    waiting(198)
+    waiting(1, status="processing")
+
+    assert outcomes(upload(client, jpeg(70))) == ["created"]
+    response = upload(client, jpeg(71))
+
+    assert response.status_code == 429
+    assert response.headers["Retry-After"] == "60"
+    (item,) = response.json()
+    assert (item["error"], item["retry_after"]) == (IN_PROGRESS_TEXT, 60)
+
+
+def test_documents_of_other_users_and_finished_ones_take_no_room(
+    client: TestClient, waiting, create_user_and_return_auth
+):
+    other = create_user_and_return_auth(email="other@mail.com")
+    waiting(200, user_id=client.get("/me", headers=other).json()["id"])
+    waiting(200, status="needs_review")
+
+    assert outcomes(upload(client, jpeg(70))) == ["created"]
+
+
+def test_a_full_queue_refuses_reprocessing_and_a_rereading_type_change(
+    client: TestClient, waiting, insert_document, sql, redis_down
+):
+    """Предел считается по базе и действует и без Redis."""
+    waiting(200)
+    document_id = insert_document(
+        status="needs_review", type="receipt", file_format="jpg"
+    )
+    sql(
+        "INSERT INTO document_pages (document_id, page_number, original_key, ocr_text) "
+        "VALUES (%s, 1, 'page', 'текст чека')",
+        (document_id,),
+    )
+
+    for action, body in (("reprocess", {}), ("type", {"type": "z2"})):
+        response = client.post(
+            f"/documents/{document_id}/{action}", json={"version": 1, **body}
+        )
+        assert response.status_code == 429, action
+        assert response.json()["detail"] == IN_PROGRESS_TEXT
+        assert response.headers["Retry-After"] == "60"
+
+    assert sql(
+        "SELECT status, type, version FROM documents WHERE id = %s", (document_id,)
+    ) == [("needs_review", "receipt", 1)]
+
+
+def test_a_type_change_that_needs_no_recognition_works_with_a_full_queue(
+    client: TestClient, waiting, insert_document
+):
+    waiting(200)
+    document_id = insert_document(status="needs_review", type="receipt")
+
+    response = client.post(
+        f"/documents/{document_id}/type", json={"version": 1, "type": "z2"}
+    )
+
+    assert response.status_code == 200
+
+
 # ---------- Тексты ----------
 
 

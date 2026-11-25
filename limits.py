@@ -11,10 +11,12 @@ import logging
 import math
 from dataclasses import dataclass
 
+import psycopg
 import redis
 from fastapi import Request
 
 from config import TRUSTED_PROXIES
+from db import count_documents_in_progress
 from deps import job_queue
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,14 @@ REGISTER_IP = Limit("register_ip", 10, 60 * 60)
 # Принятые файлы пользователя из веба и Telegram вместе (intake.accept_file).
 UPLOADS = Limit(
     "uploads", 100, 60 * 60, "Превышен лимит загрузок, повторите через {wait}"
+)
+
+# Это не частота, а состояние: считается по базе и действует без Redis.
+MAX_IN_PROGRESS = 200
+IN_PROGRESS_RETRY = 60
+IN_PROGRESS_TEXT = (
+    "Слишком много документов в обработке. Дождитесь, пока распознаются уже "
+    "отправленные"
 )
 
 
@@ -90,6 +100,23 @@ def release(limit: Limit, subject: object) -> None:
             job_queue.client.delete(key)
     except redis.RedisError:
         _skipped()
+
+
+def room_left(
+    conn: psycopg.Connection, user_id: int, excluding: int | None = None
+) -> int:
+    """Сколько ещё документов пользователя можно отправить на распознавание."""
+    busy = count_documents_in_progress(conn, user_id, excluding)
+    return max(MAX_IN_PROGRESS - busy, 0)
+
+
+def ensure_room(
+    conn: psycopg.Connection, user_id: int, excluding: int | None = None
+) -> None:
+    """RateLimited, если в обработке уже 200 документов. Проверка не атомарна: несколько
+    одновременных приёмов одного пользователя могут превысить предел на пару документов."""
+    if not room_left(conn, user_id, excluding):
+        raise RateLimited(IN_PROGRESS_TEXT, IN_PROGRESS_RETRY)
 
 
 def client_ip(request: Request) -> str:
