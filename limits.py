@@ -46,6 +46,8 @@ UPLOADS = Limit(
 # «Распознать заново», смена типа с новым разбором и массовое действие (одно нажатие).
 REPROCESS = Limit("reprocess", 30, 60 * 60)
 LINK_CODE = Limit("link_code", 10, 60 * 60)
+# /start с недействительным кодом, на Telegram-аккаунт.
+BAD_START = Limit("bad_start", 10, 60 * 60)
 
 # Это не частота, а состояние: считается по базе и действует без Redis.
 MAX_IN_PROGRESS = 200
@@ -86,8 +88,23 @@ def take(limit: Limit, subject: object) -> None:
         _skipped()
         return
 
-    retry_after = max(math.ceil(ttl_ms / 1000), 1)
-    raise RateLimited(limit.message.format(wait=wait_text(retry_after)), retry_after)
+    raise _refusal(limit, ttl_ms)
+
+
+def check(limit: Limit, subject: object) -> None:
+    """RateLimited, если окно уже заполнено. Ничего не расходует."""
+    key = _key(limit, subject)
+    try:
+        pipe = job_queue.client.pipeline()
+        pipe.get(key)
+        pipe.pttl(key)
+        used, ttl_ms = pipe.execute()
+    except redis.RedisError:
+        _skipped()
+        return
+
+    if used is not None and int(used) >= limit.max:
+        raise _refusal(limit, ttl_ms)
 
 
 def release(limit: Limit, subject: object) -> None:
@@ -181,6 +198,11 @@ def _count(number: int, one: str, few: str, many: str) -> str:
     else:
         form = many
     return f"{number} {form}"
+
+
+def _refusal(limit: Limit, ttl_ms: int) -> RateLimited:
+    retry_after = max(math.ceil(ttl_ms / 1000), 1)
+    return RateLimited(limit.message.format(wait=wait_text(retry_after)), retry_after)
 
 
 def _key(limit: Limit, subject: object) -> str:

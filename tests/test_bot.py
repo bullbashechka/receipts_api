@@ -115,6 +115,40 @@ def test_a_code_that_no_longer_works_is_refused(
     assert fake_telegram.texts() == [INVALID_LINK_TEXT]
 
 
+def test_ten_bad_codes_an_hour_block_even_a_good_one(
+    client: TestClient, fake_telegram, telegram_bot, clock, sql
+):
+    code = new_code(client)
+    for number in range(10):
+        fake_telegram.message(f"/start wrong-{number}", user_id=500)
+    telegram_bot.poll_once()
+    fake_telegram.sent.clear()
+
+    fake_telegram.message(f"/start {code}", user_id=500)
+    telegram_bot.poll_once()
+    # Отказ не повторяется чаще раза в минуту.
+    fake_telegram.message(f"/start {code}", user_id=500)
+    telegram_bot.poll_once()
+
+    assert fake_telegram.texts() == ["Слишком много запросов, повторите через 60 минут"]
+    assert client.get("/telegram/link").json()["linked"] is False
+    assert sql("SELECT count(*) FROM telegram_link_codes") == [(1,)]
+
+
+def test_good_codes_do_not_count_as_bad_ones(
+    client: TestClient, fake_telegram, telegram_bot
+):
+    for number in range(9):
+        fake_telegram.message(f"/start wrong-{number}", user_id=500)
+    for _ in range(3):
+        link(client, fake_telegram, telegram_bot)
+
+    fake_telegram.message("/start wrong-last", user_id=500)
+    telegram_bot.poll_once()
+
+    assert fake_telegram.texts() == [INVALID_LINK_TEXT]
+
+
 def test_a_telegram_linked_elsewhere_is_refused_and_the_code_survives(
     client: TestClient,
     fake_telegram,

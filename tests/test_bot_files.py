@@ -1,5 +1,8 @@
 """Приём файлов ботом (PRD §6.2, §7.3). Bot API подменён, хранилище и база настоящие."""
 
+import re
+from dataclasses import replace
+
 import pytest
 from fakes import FakeTelegram
 from fastapi.testclient import TestClient
@@ -7,6 +10,7 @@ from make_files import jpeg, pdf, png
 from test_bot import UNLINKED_TEXT, Clock, link
 
 import bot
+import limits
 import linking
 from deps import pool, storage
 from intake import MAX_FILE_BYTES
@@ -223,3 +227,40 @@ def test_the_accepted_reply_survives_a_telegram_outage(
     assert sql(
         "SELECT status, text FROM notifications_outbox ORDER BY id DESC LIMIT 1"
     ) == [("pending", ACCEPTED)]
+
+
+def test_an_exhausted_upload_limit_is_told_without_downloading_the_file(
+    client: TestClient, fake_telegram, telegram_bot, sql, monkeypatch
+):
+    monkeypatch.setattr(limits, "UPLOADS", replace(limits.UPLOADS, max=1))
+    fake_telegram.photo(jpeg(70, 48))
+    telegram_bot.poll_once()
+    fake_telegram.sent.clear()
+    downloads = fake_telegram.count("getFile")
+
+    fake_telegram.photo(jpeg(71, 48))
+    telegram_bot.poll_once()
+
+    (text,) = fake_telegram.texts()
+    assert re.fullmatch(
+        r"Превышен лимит загрузок, повторите через \d+ минут[уы]?", text
+    )
+    assert fake_telegram.count("getFile") == downloads
+    assert [row[0] for row in documents(sql)] == [1]
+
+
+def test_a_full_queue_is_told_without_downloading_the_file(
+    client: TestClient, fake_telegram, telegram_bot, sql
+):
+    ((owner,),) = sql("SELECT id FROM users")
+    sql(
+        "INSERT INTO documents (user_id, type, status, source) "
+        "SELECT %s, 'unknown', 'uploaded', 'web' FROM generate_series(1, 200)",
+        (owner,),
+    )
+
+    fake_telegram.photo(jpeg(70, 48))
+    telegram_bot.poll_once()
+
+    assert fake_telegram.texts() == [limits.IN_PROGRESS_TEXT]
+    assert fake_telegram.count("getFile") == 0

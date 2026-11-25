@@ -27,6 +27,7 @@ import psycopg
 import redis
 
 import deps
+import limits
 import linking
 import notifications
 import telegram_texts
@@ -53,6 +54,7 @@ from intake import (
     AcceptResult,
     accept_file,
     enqueue_created,
+    limit_refusal,
 )
 from logging_setup import (
     bind_log_context,
@@ -386,7 +388,7 @@ class Bot:
         attachment = _attachment_of(message)
         if attachment is None:
             raise RuntimeError("в альбоме сообщение без файла")
-        content = failure or self._download(attachment)
+        content = failure or self._download(message["from"]["id"], attachment)
 
         def accept(chat: Chat, message: Message) -> None:
             link = fetch_telegram_link_by_telegram_id(chat.conn, message["from"]["id"])
@@ -403,6 +405,7 @@ class Bot:
                     "document_id": result.document_id,
                     "status": result.document_status,
                     "error": result.error,
+                    "retry_after": result.retry_after,
                     "name": attachment.file_name,
                     "photo": "photo" in message,
                     "message_id": message.get("message_id"),
@@ -428,6 +431,7 @@ class Bot:
                     document_id=item["document_id"],
                     document_status=item["status"],
                     error=item["error"],
+                    retry_after=item.get("retry_after"),
                 )
             )
 
@@ -444,7 +448,7 @@ class Bot:
         self, update_id: int, message: Message, attachment: Attachment
     ) -> None:
         """Скачивает файл (вне транзакции) и принимает его."""
-        content = self._download(attachment)
+        content = self._download(message["from"]["id"], attachment)
 
         def accept(chat: Chat, message: Message) -> None:
             # Пока файл скачивался, Telegram могли отключить или подключить к другому.
@@ -459,12 +463,21 @@ class Bot:
 
         self._commit(update_id, message, accept)
 
-    def _download(self, attachment: Attachment) -> bytes | AcceptResult:
+    def _download(
+        self, telegram_user_id: int, attachment: Attachment
+    ) -> bytes | AcceptResult:
         """Содержимое файла или отказ, если получить его нельзя."""
         name = attachment.file_name or ""
         too_big = AcceptResult(filename=name, result="rejected", error=ERROR_TOO_BIG)
         if attachment.file_size is not None and attachment.file_size > MAX_FILE_BYTES:
             return too_big
+
+        # Известный заранее отказ по лимиту: файл тогда не скачивается впустую.
+        with pool.connection() as conn:
+            link = fetch_telegram_link_by_telegram_id(conn, telegram_user_id)
+            refusal = limit_refusal(conn, link.user_id, name) if link else None
+        if refusal is not None:
+            return refusal
 
         try:
             return deps.telegram_client.fetch_file(
@@ -522,7 +535,8 @@ class Bot:
             )
         else:
             chat.reply(
-                telegram_texts.rejected(result.error or ""), user_id=link.user_id
+                telegram_texts.rejected(result.error or "", result.retry_after),
+                user_id=link.user_id,
             )
 
     def _commit(
@@ -592,14 +606,29 @@ class Bot:
             chat.reply(telegram_texts.NO_FILE, user_id=link.user_id)
 
     def _link(self, chat: Chat, sender: dict[str, Any], code: str) -> None:
-        result = linking.redeem_code(
-            chat.conn,
-            code=code,
-            telegram_user_id=sender["id"],
-            chat_id=chat.chat_id,
-            username=sender.get("username"),
-        )
-        if result.outcome == "invalid":
+        # Место в лимите занято заранее и возвращается, если код не оказался неверным.
+        try:
+            limits.take(limits.BAD_START, sender["id"])
+        except limits.RateLimited as error:
+            if self._may_notify(chat.chat_id):
+                chat.reply(error.detail)
+            return
+
+        invalid = False
+        try:
+            result = linking.redeem_code(
+                chat.conn,
+                code=code,
+                telegram_user_id=sender["id"],
+                chat_id=chat.chat_id,
+                username=sender.get("username"),
+            )
+            invalid = result.outcome == "invalid"
+        finally:
+            if not invalid:
+                limits.release(limits.BAD_START, sender["id"])
+
+        if invalid:
             chat.reply(telegram_texts.LINK_INVALID)
         elif result.outcome == "taken":
             chat.reply(telegram_texts.LINK_TAKEN)

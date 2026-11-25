@@ -1,5 +1,8 @@
 """Альбомы в боте (PRD §6.2, §7.2): один ответ на группу, без дублей после перезапуска."""
 
+import re
+from dataclasses import replace
+
 import psycopg
 import pytest
 from fakes import FakeTelegram
@@ -8,6 +11,7 @@ from make_files import jpeg, png
 from test_bot import UNLINKED_TEXT, Clock, link
 
 import bot
+import limits
 
 FORMATS = "Допустимые форматы: JPG, PNG, HEIC или PDF до 10 МБ"
 FOUR_ACCEPTED = "Документы приняты (4), распознаю…"
@@ -276,3 +280,21 @@ def test_an_unlinked_album_gets_one_instruction_and_downloads_nothing(
     assert fake_telegram.texts() == [UNLINKED_TEXT]
     assert fake_telegram.count("getFile") == 0
     assert document_count(sql) == 0
+
+
+def test_album_files_over_the_upload_limit_are_listed_in_the_one_reply(
+    fake_telegram, telegram_bot, clock, sql, monkeypatch
+):
+    monkeypatch.setattr(limits, "UPLOADS", replace(limits.UPLOADS, max=2))
+    album(fake_telegram, 3)
+
+    run_out(telegram_bot, clock)
+
+    (reply,) = fake_telegram.sent
+    assert re.fullmatch(
+        r"Документы приняты \(2\), распознаю…\n\nНе приняты:\n"
+        r"• Фото 3: Превышен лимит загрузок, повторите через \d+ минут[уы]?",
+        reply.text,
+    ), reply.text
+    assert document_count(sql) == 2
+    assert fake_telegram.count("getFile") == 2

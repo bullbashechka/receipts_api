@@ -12,11 +12,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from urllib.parse import urlsplit
 
+import limits
 from amounts import format_date, format_money
 from config import CONFIDENCE_THRESHOLD, WEB_APP_BASE_URL
 from documents import STATUS_NAMES, Status
 from excel import TYPE_NAMES
-from intake import ERROR_STORAGE, MAX_FILE_BYTES
+from intake import ERROR_STORAGE, ERROR_UPLOAD_LIMIT, MAX_FILE_BYTES
 from models import DocumentOut, FieldValueOut
 
 UNKNOWN_TYPE = "Тип не определён"
@@ -137,8 +138,18 @@ def duplicate(document_status: str | None) -> str:
     return DUPLICATE
 
 
-def rejected(error: str) -> str:
-    """Ответ на непринятый файл: причина и допустимые форматы."""
+def limit_reason(error: str, retry_after: int) -> str:
+    """Отказ по лимиту: для лимита загрузок с временем ожидания."""
+    if error == ERROR_UPLOAD_LIMIT:
+        return limits.UPLOADS.message.format(wait=limits.wait_text(retry_after))
+    return html.escape(error, quote=False)
+
+
+def rejected(error: str, retry_after: int | None = None) -> str:
+    """Ответ на непринятый файл: причина и допустимые форматы. У отказа по лимиту есть
+    retry_after, и совет о форматах тут ни при чём."""
+    if retry_after is not None:
+        return limit_reason(error, retry_after)
     if error == ERROR_STORAGE:
         return STORAGE_UNAVAILABLE
     if error == DOWNLOAD_FAILED:
@@ -155,6 +166,7 @@ class AlbumEntry:
     document_id: int | None = None
     document_status: str | None = None
     error: str | None = None
+    retry_after: int | None = None
 
 
 # Причины отказа, при которых совет о форматах ни при чём, и как они звучат в списке.
@@ -169,6 +181,13 @@ def _short(label: str) -> str:
     if len(label) > _MAX_LABEL:
         label = label[: _MAX_LABEL - 1] + "…"
     return html.escape(label, quote=False)
+
+
+def _reason(entry: AlbumEntry) -> str:
+    error = entry.error or ""
+    if entry.retry_after is not None:
+        return limit_reason(error, entry.retry_after)
+    return _TEMPORARY_REASONS.get(error, html.escape(error, quote=False))
 
 
 def album(entries: Sequence[AlbumEntry]) -> str:
@@ -192,13 +211,12 @@ def album(entries: Sequence[AlbumEntry]) -> str:
 
     refused = [entry for entry in entries if entry.outcome == "rejected"]
     if refused:
-        lines = [
-            f"• {_short(entry.label)}: "
-            f"{_TEMPORARY_REASONS.get(entry.error or '', html.escape(entry.error or '', quote=False))}"
-            for entry in refused
-        ]
+        lines = [f"• {_short(entry.label)}: {_reason(entry)}" for entry in refused]
         parts.append("Не приняты:\n" + "\n".join(lines))
-        if any(entry.error not in _TEMPORARY_REASONS for entry in refused):
+        if any(
+            entry.error not in _TEMPORARY_REASONS and entry.retry_after is None
+            for entry in refused
+        ):
             parts.append(f"Допустимые форматы: {_FORMATS}")
 
     return "\n\n".join(parts)

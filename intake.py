@@ -230,15 +230,9 @@ def accept_file(
     if found is not None:
         return _duplicate(filename, found)
 
-    try:
-        limits.ensure_room(conn, user_id)
-    except limits.RateLimited as error:
-        return _rejected(filename, error.detail, error.retry_after)
-
-    try:
-        limits.take(limits.UPLOADS, user_id)
-    except limits.RateLimited as error:
-        return _rejected(filename, ERROR_UPLOAD_LIMIT, error.retry_after)
+    refusal = limit_refusal(conn, user_id, filename, reserve=True)
+    if refusal is not None:
+        return refusal
 
     # Место в лимите занято: если документ не появится, оно возвращается.
     result = None
@@ -256,6 +250,25 @@ def accept_file(
         if result is None or result.result != "created":
             limits.release(limits.UPLOADS, user_id)
     return result
+
+
+def limit_refusal(
+    conn: psycopg.Connection, user_id: int, filename: str, *, reserve: bool = False
+) -> AcceptResult | None:
+    """Отказ по лимитам или None. С reserve занимает место в лимите загрузок (его нужно
+    вернуть, если документ не появится). Без него ничего не расходует: так бот узнаёт об
+    отказе ещё до того, как скачает файл."""
+    try:
+        limits.ensure_room(conn, user_id)
+    except limits.RateLimited as error:
+        return _rejected(filename, error.detail, error.retry_after)
+
+    spend = limits.take if reserve else limits.check
+    try:
+        spend(limits.UPLOADS, user_id)
+    except limits.RateLimited as error:
+        return _rejected(filename, ERROR_UPLOAD_LIMIT, error.retry_after)
+    return None
 
 
 def _store(
