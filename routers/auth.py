@@ -38,9 +38,14 @@ def me(user_id: Annotated[int, Depends(get_current_user_id)]) -> UserOut:
 @router.post(
     "/auth/register",
     status_code=201,
-    responses={409: {"description": "пользователь с такой почтой уже существует"}},
+    responses={
+        409: {"description": "пользователь с такой почтой уже существует"},
+        429: {"description": "слишком много регистраций с одного адреса"},
+    },
 )
-def create_user(user: UserRegister) -> UserOut:
+def create_user(user: UserRegister, request: Request) -> UserOut:
+    # До хэширования: лимит защищает и от нагрузки argon2.
+    limits.take(limits.REGISTER_IP, limits.client_ip(request))
     password_hash = hasher.hash(user.password)
     with pool.connection() as conn:
         try:

@@ -104,6 +104,30 @@ def test_without_redis_logins_are_not_limited_and_it_is_logged(
     assert "лимит не проверен: Redis недоступен" in caplog.messages
 
 
+# ---------- Регистрация ----------
+
+
+@pytest.mark.no_auth
+def test_one_address_gets_ten_registrations_an_hour(client: TestClient):
+    for number in range(10):
+        response = client.post(
+            "/auth/register",
+            json={"email": f"new{number}@mail.com", "password": "password-example"},
+        )
+        assert response.status_code == 201
+
+    response = client.post(
+        "/auth/register",
+        json={"email": "one-more@mail.com", "password": "password-example"},
+    )
+
+    assert response.status_code == 429
+    assert (
+        response.json()["detail"] == "Слишком много запросов, повторите через 60 минут"
+    )
+    assert 3500 < int(response.headers["Retry-After"]) <= 3600
+
+
 # ---------- Тексты ----------
 
 

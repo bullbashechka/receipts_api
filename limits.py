@@ -34,6 +34,7 @@ class Limit:
 # Вход: неудачные попытки на пару IP + email и все попытки с одного IP.
 LOGIN_PAIR = Limit("login_pair", 5, 60)
 LOGIN_IP = Limit("login_ip", 20, 60)
+REGISTER_IP = Limit("register_ip", 10, 60 * 60)
 
 
 class RateLimited(Exception):
