@@ -268,8 +268,10 @@ class FakeTelegram:
     def _getUpdates(self, body: dict) -> httpx.Response:
         offset = body.get("offset")
         if offset is not None:
-            # Как настоящий Telegram: смещение подтверждает всё, что раньше него.
-            self.updates = [u for u in self.updates if u["update_id"] >= offset]
+            # Как настоящий Telegram: смещение подтверждает всё, что раньше него. Старые
+            # убираются по одному: тест может в это время добавлять новые (сервер в потоке).
+            for update in [u for u in self.updates if u["update_id"] < offset]:
+                self.updates.remove(update)
         return self._ok(list(self.updates))
 
     def _getFile(self, body: dict) -> httpx.Response:
