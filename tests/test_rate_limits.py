@@ -1,5 +1,6 @@
 """Ограничение частоты запросов (PRD §7.10)."""
 
+import ipaddress
 import logging
 import re
 
@@ -102,6 +103,42 @@ def test_without_redis_logins_are_not_limited_and_it_is_logged(
 
     assert codes == {401}
     assert "лимит не проверен: Redis недоступен" in caplog.messages
+
+
+# ---------- Адрес клиента ----------
+
+
+def guess(client: TestClient, number: int, forwarded: str):
+    return client.post(
+        "/auth/login",
+        json={"email": f"guess{number}@mail.com", "password": "password-example"},
+        headers={"X-Forwarded-For": forwarded},
+    )
+
+
+@pytest.mark.no_auth
+def test_a_forwarded_address_from_a_stranger_is_ignored(client: TestClient):
+    for number in range(20):
+        assert guess(client, number, f"203.0.113.{number}").status_code == 401
+
+    assert guess(client, 20, "203.0.113.200").status_code == 429
+
+
+@pytest.mark.no_auth
+def test_a_trusted_proxy_passes_the_real_address(client: TestClient, monkeypatch):
+    monkeypatch.setattr(
+        limits, "TRUSTED_PROXIES", (ipaddress.ip_network("10.0.0.0/8"),)
+    )
+    proxy = TestClient(app, client=("10.0.0.2", 40000))
+
+    # Разные клиенты за прокси считаются порознь.
+    for number in range(21):
+        assert guess(proxy, number, f"203.0.113.{number}").status_code == 401
+
+    for number in range(20):
+        guess(proxy, 100 + number, "198.51.100.1")
+    # Учитывается крайний справа посторонний адрес: приписанный клиентом слева не помогает.
+    assert guess(proxy, 200, "1.2.3.4, 198.51.100.1, 10.0.0.3").status_code == 429
 
 
 # ---------- Регистрация ----------

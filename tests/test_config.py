@@ -165,6 +165,20 @@ def prd_env_names() -> list[str]:
     return re.findall(r"^\| `([A-Z0-9_]+)` \|", section, flags=re.MULTILINE)
 
 
+@pytest.mark.parametrize("value", ["proxy.local", "10.0.0.1, 300.1.1.1", "10.0.0.0/40"])
+def test_start_with_bad_trusted_proxies_fails(value):
+    result = import_config(TRUSTED_PROXIES=value)
+
+    assert result.returncode != 0
+    assert "TRUSTED_PROXIES" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_trusted_proxies_are_addresses_and_networks_or_nothing():
+    for value in ("", "10.0.0.1, 172.18.0.0/16, ::1,"):
+        assert import_config(TRUSTED_PROXIES=value).returncode == 0
+
+
 def test_env_example_lists_every_variable_from_prd():
     names = prd_env_names()
     example = parse_env_example()

@@ -5,6 +5,7 @@
 сервис не успевает принять ни одного запроса с неверной конфигурацией.
 """
 
+import ipaddress
 import os
 import re
 import sys
@@ -94,6 +95,18 @@ def _url_problem(value: str, schemes: tuple[str, ...]) -> str | None:
     return None
 
 
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_networks(value: str) -> tuple[Network, ...]:
+    """Адреса и сети через запятую. ValueError, если какая-то часть не разбирается."""
+    return tuple(
+        ipaddress.ip_network(part.strip(), strict=False)
+        for part in value.split(",")
+        if part.strip()
+    )
+
+
 def validate_env(env: Mapping[str, str]) -> list[str]:
     """Возвращает список всех найденных проблем конфигурации (пустой, если всё хорошо)."""
     errors: list[str] = []
@@ -170,6 +183,14 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
             errors.append(f"{name} должен быть положительным числом секунд")
 
     errors += _telegram_problems(env)
+
+    try:
+        parse_networks(env.get("TRUSTED_PROXIES", ""))
+    except ValueError:
+        errors.append(
+            "TRUSTED_PROXIES: адреса и сети через запятую, например 10.0.0.5 или "
+            "172.18.0.0/16"
+        )
 
     for name in ("LUNA6_API_URL", "OPENAI_BASE_URL"):
         value = env.get(name, "").strip()
@@ -293,5 +314,7 @@ TELEGRAM_BOT_USERNAME = _text("TELEGRAM_BOT_USERNAME").removeprefix("@")
 TELEGRAM_API_URL = _text("TELEGRAM_API_URL", DEFAULT_TELEGRAM_API_URL).rstrip("/")
 # Адрес веб-приложения для ссылок в сообщениях бота.
 WEB_APP_BASE_URL = _text("WEB_APP_BASE_URL", DEFAULT_WEB_APP_BASE_URL).rstrip("/")
+# Прокси, чьему заголовку X-Forwarded-For верят лимиты запросов (этап 7).
+TRUSTED_PROXIES = parse_networks(_text("TRUSTED_PROXIES"))
 # Порт /health сервиса bot (и метрик, этап 8).
 METRICS_PORT = int(_text("METRICS_PORT", DEFAULT_METRICS_PORT))

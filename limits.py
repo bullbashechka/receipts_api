@@ -6,6 +6,7 @@
 не проскочит мимо счётчика. Без Redis лимиты не применяются, событие пишется в лог.
 """
 
+import ipaddress
 import logging
 import math
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from dataclasses import dataclass
 import redis
 from fastapi import Request
 
+from config import TRUSTED_PROXIES
 from deps import job_queue
 
 logger = logging.getLogger(__name__)
@@ -87,8 +89,47 @@ def release(limit: Limit, subject: object) -> None:
 
 
 def client_ip(request: Request) -> str:
-    """Адрес клиента из соединения."""
-    return request.client.host if request.client else "unknown"
+    """Адрес клиента из соединения. X-Forwarded-For учитывается, только если соединение
+    пришло от доверенного прокси (TRUSTED_PROXIES): тогда это крайний справа посторонний
+    адрес заголовка, то есть тот, который записал сам прокси. Всё левее клиент мог
+    приписать сам."""
+    host = request.client.host if request.client else "unknown"
+    if not _is_trusted(host):
+        return host
+
+    forwarded = [
+        part.strip()
+        for value in request.headers.getlist("x-forwarded-for")
+        for part in value.split(",")
+    ]
+    nearest = host
+    for address in reversed(forwarded):
+        if _parse_address(address) is None:
+            break
+        nearest = address
+        if not _is_trusted(address):
+            break
+    return nearest
+
+
+def _parse_address(
+    value: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    # ::ffff:10.0.0.1 это тот же 10.0.0.1.
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def _is_trusted(value: str) -> bool:
+    address = _parse_address(value)
+    return address is not None and any(
+        address in network for network in TRUSTED_PROXIES
+    )
 
 
 def wait_text(seconds: int) -> str:
