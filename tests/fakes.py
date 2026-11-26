@@ -194,6 +194,7 @@ class FakeTelegram:
                     "message_id": message_id,
                     "date": 1_764_000_000,
                     "chat": {"id": user_id, "type": "private"},
+                    "from": {"id": 1, "is_bot": True, "username": "receipts_bot"},
                 },
                 "data": data,
             },

@@ -125,13 +125,13 @@ def attach(
     if target_id == sheet_id:
         raise ActionRefused(422, SELF_ATTACH)
 
-    # Блокировки по возрастанию номера, как везде.
-    if target_id < sheet_id:
-        target = _lock_target(conn, target_id, user_id)
-        state = _lock_sheet(conn, sheet_id, user_id, version)
-    else:
-        state = _lock_sheet(conn, sheet_id, user_id, version)
-        target = _lock_target(conn, target_id, user_id)
+    # Блокировки по возрастанию номера, как везде; проверки потом: сначала лист, затем цель.
+    locked = {
+        document_id: lock_document(conn=conn, document_id=document_id, user_id=user_id)
+        for document_id in sorted((sheet_id, target_id))
+    }
+    state = _checked_sheet(locked[sheet_id], version)
+    target = _checked_target(locked[target_id], target_id)
 
     if state.file_format is None:
         raise ActionRefused(409, NO_SOURCE_FILE)
@@ -187,10 +187,7 @@ def finish_attach(user_id: int, sheet_id: int, target_id: int) -> None:
     requeue(user_id, target_id)
 
 
-def _lock_sheet(
-    conn: psycopg.Connection, sheet_id: int, user_id: int, version: int | None
-) -> DocumentState:
-    state = lock_document(conn=conn, document_id=sheet_id, user_id=user_id)
+def _checked_sheet(state: DocumentState | None, version: int | None) -> DocumentState:
     if state is None:
         raise SheetNotFoundError
     if version is not None and version != state.version:
@@ -198,13 +195,9 @@ def _lock_sheet(
     return state
 
 
-def _lock_target(
-    conn: psycopg.Connection, target_id: int, user_id: int
-) -> DocumentState:
-    """Документ, к которому присоединяют, под блокировкой: у него должен быть файл, и он
-    должен ждать проверки или быть «ошибкой обработки»."""
-    target = lock_document(conn=conn, document_id=target_id, user_id=user_id)
-
+def _checked_target(target: DocumentState | None, target_id: int) -> DocumentState:
+    """Документ, к которому присоединяют: у него должен быть файл, и он должен ждать
+    проверки или быть «ошибкой обработки»."""
     if target is None:
         raise ActionRefused(404, f"Документ № {target_id} не найден")
     if target.file_format is None:

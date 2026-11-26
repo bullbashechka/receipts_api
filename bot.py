@@ -27,6 +27,7 @@ import psycopg
 import redis
 
 import deps
+import document_actions
 import limits
 import linking
 import notifications
@@ -48,6 +49,7 @@ from db import (
     save_update_result,
 )
 from deps import job_queue, pool, wait_for_schema
+from document_actions import ActionRefused, SheetNotFoundError
 from intake import (
     ERROR_TOO_BIG,
     MAX_FILE_BYTES,
@@ -133,6 +135,8 @@ class Chat:
         self.queued: list[int] = []
         # Принятые файлы: их задания ставятся в очередь после коммита.
         self.accepted: list[AcceptResult] = []
+        # Что сделать после коммита (присоединённый лист, ответ на нажатие кнопки).
+        self.after_commit: list[Callable[[], None]] = []
 
     def reply(
         self,
@@ -317,6 +321,15 @@ class Bot:
 
     def _process(self, update: dict[str, Any]) -> None:
         update_id = update["update_id"]
+        callback = update.get("callback_query")
+        if isinstance(callback, dict) and _is_message(callback.get("message")):
+            self._commit(
+                update_id,
+                callback["message"],
+                lambda chat, message: self._press(chat, callback),
+            )
+            return
+
         message = update.get("message")
         if not _is_message(message):
             with pool.connection() as conn:
@@ -558,6 +571,11 @@ class Bot:
 
         # Транзакция зафиксирована: worker увидит принятый документ.
         enqueue_created(chat.accepted)
+        for after in chat.after_commit:
+            try:
+                after()
+            except Exception:
+                logger.exception("действие после коммита не выполнено")
         for notification in chat.queued:
             notifications.send_reply_now(notification)
 
@@ -604,6 +622,52 @@ class Bot:
             self._unlink(chat, link)
         else:
             chat.reply(telegram_texts.NO_FILE, user_id=link.user_id)
+
+    def _press(self, chat: Chat, callback: dict[str, Any]) -> None:
+        """Нажатие кнопки под сообщением бота. Сейчас кнопка одна: «Присоединить» под
+        сводкой второго листа (attach:<лист>:<документ>)."""
+        callback_id = str(callback.get("id", ""))
+        chat.after_commit.append(lambda: self._answer_press(callback_id))
+
+        link = fetch_telegram_link_by_telegram_id(chat.conn, callback["from"]["id"])
+        if link is None:
+            chat.reply(telegram_texts.instruction())
+            return
+
+        parsed = _parse_attach(str(callback.get("data", "")))
+        if parsed is None:
+            return
+        sheet_id, target_id = parsed
+        bind_log_context(user_id=link.user_id, document_id=sheet_id)
+
+        try:
+            # Точка сохранения: отказ не должен ломать транзакцию обновления.
+            with chat.conn.transaction():
+                document_actions.attach(
+                    chat.conn, link.user_id, sheet_id, target_id, None, via="telegram"
+                )
+        except SheetNotFoundError:
+            chat.reply(telegram_texts.SHEET_GONE, user_id=link.user_id)
+        except (ActionRefused, limits.RateLimited) as error:
+            chat.reply(error.detail, user_id=link.user_id)
+        else:
+            chat.after_commit.insert(
+                0,
+                lambda: document_actions.finish_attach(
+                    link.user_id, sheet_id, target_id
+                ),
+            )
+            chat.reply(telegram_texts.sheet_attached(target_id), user_id=link.user_id)
+
+    def _answer_press(self, callback_id: str) -> None:
+        """Гасит часики на кнопке. Не вышло: кнопка сама погаснет через несколько секунд."""
+        try:
+            deps.telegram_client.answer_callback(callback_id)
+        except TELEGRAM_FAILURES:
+            logger.warning(
+                "ответ на нажатие кнопки не отправлен",
+                extra={"external_service": "telegram", "stage": "callback"},
+            )
 
     def _link(self, chat: Chat, sender: dict[str, Any], code: str) -> None:
         # Место в лимите занято заранее и возвращается, если код не оказался неверным.
@@ -670,6 +734,16 @@ class Bot:
         except redis.RedisError:
             logger.warning("лимит ответов не проверен: Redis недоступен")
             return True
+
+
+def _parse_attach(data: str) -> tuple[int, int] | None:
+    """callback_data кнопки «Присоединить»: attach:<лист>:<документ>."""
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "attach":
+        return None
+    if not (parts[1].isdecimal() and parts[2].isdecimal()):
+        return None
+    return int(parts[1]), int(parts[2])
 
 
 def _is_message(message: object) -> TypeGuard[Message]:
