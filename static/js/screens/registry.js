@@ -82,6 +82,7 @@ const sameSet = (a, b) => a.length === b.length && a.every((item) => b.includes(
 // ---------------------------------------------------------------- разметка частей
 
 function documentSubtitle(item) {
+  if (item.continuation_of) return `Похоже на лист документа № ${item.continuation_of}`;
   return item.registry.counterparty_name ?? (item.type === "unknown" ? item.file_name : null) ?? "";
 }
 

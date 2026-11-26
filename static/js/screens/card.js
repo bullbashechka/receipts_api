@@ -44,6 +44,8 @@ const ACTION_NAMES = {
   filled_manually: "Заполнение вручную",
   recognized: "Документ распознан",
   processing_failed: "Ошибка обработки",
+  sheet_attached: "Присоединён лист",
+  attached: "Присоединён к другому документу",
 };
 
 export function mount({ container, route, shell }) {
@@ -156,6 +158,38 @@ export function mount({ container, route, shell }) {
     if (!agreed || destroyed) return;
     await autosave.idle();
     show(await api.post(`/documents/${id}/reprocess`, { version: doc.version }));
+  }
+
+  /** Страницы этого документа становятся следующими страницами документа targetId. */
+  async function attachTo(targetId) {
+    await autosave.idle();
+    if (destroyed) return;
+    const target = await api.post(`/documents/${id}/attach`, { version: doc.version, target_id: targetId });
+    showToast(`Лист присоединён, документ № ${target.id} распознаётся заново`);
+    navigate(`#/documents/${target.id}`);
+  }
+
+  async function attachToChosen() {
+    const input = h("input", { class: "ui-input ui-num", type: "number", min: "1", step: "1", inputmode: "numeric", required: true, value: doc.continuation_of ?? "" });
+    // Enter в поле подтверждает, а не отменяет (первая кнопка окна это «Отмена»).
+    input.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      input.form?.querySelector('button[value="confirm"]')?.click();
+    });
+    const agreed = await confirmDialog({
+      title: "Присоединить к другому документу?",
+      text: "Страницы этого документа станут следующими страницами выбранного, а сам он пропадёт из реестра. Выбранный документ распознается заново, ваши правки в нём сохранятся.",
+      content: h("label", { class: "ui-stack" }, h("span", { class: "ui-field-label" }, "Номер документа"), input),
+      confirmLabel: "Присоединить",
+    });
+    if (!agreed || destroyed) return;
+    const targetId = Number(input.value);
+    if (!Number.isInteger(targetId) || targetId < 1) {
+      showToast("Укажите номер документа");
+      return;
+    }
+    await attachTo(targetId);
   }
 
   async function fillManually() {
@@ -451,6 +485,7 @@ export function mount({ container, route, shell }) {
       buttons.push(actionButton("Удалить", { class: "ui-btn ui-btn-ghost ui-btn-danger", icon: "trash" }, deleteDocument));
       const canRestart = Boolean(current.file_format) && (current.status === "needs_review" || current.status === "failed");
       if (canRestart) buttons.push(actionButton("Распознать заново", { icon: "refresh" }, reprocess));
+      if (canRestart) buttons.push(actionButton("Присоединить к документу…", {}, attachToChosen));
       if (current.status === "needs_review" && current.type !== "unknown") buttons.push(actionButton("Сменить тип", {}, () => chooseType()));
       if (current.status === "failed") buttons.push(actionButton("Заполнить вручную", {}, fillManually));
       if (current.status === "needs_review" || current.status === "verified") {
@@ -484,6 +519,17 @@ export function mount({ container, route, shell }) {
       if (IN_PROGRESS.has(current.status)) node = h("div", { class: "ui-banner" }, h("span", { class: "ui-spin" }), h("span", {}, "Документ распознаётся. Поля появятся здесь, когда распознавание закончится."));
       else if (current.status === "failed") node = h("div", { class: "ui-banner is-fail" }, icon("alert"), h("span", {}, current.failure_reason ?? "Не удалось обработать документ"));
       else if (current.status === "verified") node = h("div", { class: "ui-banner" }, icon("check-circle"), h("span", {}, "Документ подтверждён. Чтобы править, снимите подтверждение."));
+      else if (current.status === "needs_review" && current.continuation_of) {
+        const target = current.continuation_of;
+        node = h(
+          "div",
+          { class: "ui-banner is-doubt", dataset: { continuation: String(target) } },
+          icon("info"),
+          h("span", {}, "Похоже, это продолжение ", h("a", { href: `#/documents/${target}` }, `документа № ${target}`), ": на листе нет номера, даты и суммы."),
+          h("span", { class: "ui-spacer" }),
+          h("button", { class: "ui-btn ui-btn-sm ui-btn-primary", type: "button", onclick: () => act(() => attachTo(target)) }, `Присоединить к № ${target}`),
+        );
+      }
       replaceContent(noticeSlot, node);
     }
 

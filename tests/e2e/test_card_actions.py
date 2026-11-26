@@ -295,3 +295,55 @@ def test_missing_lines_are_pointed_out(signed_in_page: Page, make_document):
 
     signed_in_page.get_by_text("Строки не извлечены").wait_for()
     assert re.search(r"Добавить строку", signed_in_page.content())
+
+
+# ---------------------------------------------------------------- присоединение листа
+
+
+@pytest.fixture
+def sheet_pair(upload_document, process_jobs, sql) -> tuple[int, int]:
+    """Накладная и её второй лист, снятый отдельно: у листа нет ни типа, ни номера."""
+    first = upload_document()
+    second = upload_document()
+    process_jobs()
+    sql("UPDATE documents SET type = 'z2', doc_number = '17' WHERE id = %s", (first,))
+    return first, second
+
+
+def test_a_second_sheet_is_attached_from_its_notice(
+    signed_in_page: Page, client, sheet_pair
+):
+    first, second = sheet_pair
+    signed_in_page.goto("/ui/#/documents")
+    expect(
+        signed_in_page.get_by_text(f"Похоже на лист документа № {first}")
+    ).to_be_visible()
+
+    open_card(signed_in_page, {"id": second})
+    notice = signed_in_page.locator(".ui-banner").filter(
+        has_text="Похоже, это продолжение"
+    )
+    expect(notice).to_contain_text(f"документа № {first}")
+    notice.get_by_role("button", name=f"Присоединить к № {first}").click()
+
+    signed_in_page.wait_for_url(re.compile(f"#/documents/{first}$"))
+    expect(signed_in_page.get_by_text("Лист присоединён", exact=False)).to_be_visible()
+    assert client.get(f"/documents/{second}").status_code == 404
+    assert client.get(f"/documents/{first}").json()["status"] == "uploaded"
+
+
+def test_a_document_is_attached_to_a_number_typed_in_the_dialog(
+    signed_in_page: Page, client, sheet_pair
+):
+    first, second = sheet_pair
+    open_card(signed_in_page, {"id": second})
+
+    button(signed_in_page, "Присоединить к документу…").click()
+    dialog = signed_in_page.get_by_role("dialog")
+    number = dialog.get_by_label("Номер документа")
+    expect(number).to_have_value(str(first))
+    number.fill(str(first))
+    number.press("Enter")
+
+    signed_in_page.wait_for_url(re.compile(f"#/documents/{first}$"))
+    assert client.get(f"/documents/{second}").status_code == 404
