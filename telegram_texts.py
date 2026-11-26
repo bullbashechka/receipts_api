@@ -46,6 +46,7 @@ STORAGE_UNAVAILABLE = (
     "Хранилище временно недоступно, отправьте документ ещё раз через несколько минут"
 )
 FILE_FAILED = "Не удалось обработать файл"
+SHEET_GONE = "Этот лист уже присоединён к документу или удалён"
 # Имя файла в списке альбома: длинные имена не должны раздуть сообщение за предел Telegram.
 _MAX_LABEL = 64
 _RETRY_HINT = (
@@ -314,6 +315,31 @@ def _link_line(url: str) -> str:
 
 def _value(value: object | None) -> str:
     return EMPTY if value in (None, "") else html.escape(str(value), quote=False)
+
+
+def sheet_message(sheet: DocumentOut, target: DocumentOut) -> str:
+    """Сводка листа без шапки: похоже, это продолжение документа target."""
+    title = f"{type_name(target.type)} № {_value(target.registry.doc_number)}"
+    if target.registry.doc_date:
+        title += f" от {format_date(target.registry.doc_date)}"
+    return (
+        f"<b>Второй лист?</b>\n"
+        f"Похоже, это второй лист документа № {target.id} ({title}): на нём нет номера, "
+        "даты и суммы.\n"
+        f"Присоединить его к документу № {target.id}? Документ распознается заново "
+        "вместе с этим листом."
+    )
+
+
+def attach_button(sheet_id: int, target_id: int) -> tuple[str, str]:
+    """Кнопка-действие «Присоединить»: текст и callback_data (не длиннее 64 байт)."""
+    return f"Присоединить к № {target_id}", f"attach:{sheet_id}:{target_id}"
+
+
+def sheet_attached(target_id: int) -> str:
+    return (
+        f"Лист присоединён к документу № {target_id}. Распознаю заново и пришлю итог."
+    )
 
 
 def type_name(document_type: str) -> str:

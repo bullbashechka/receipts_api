@@ -102,6 +102,60 @@ def test_a_link_that_is_not_a_button_goes_into_the_text():
     )
 
 
+ATTACH = ("Присоединить к № 12", "attach:13:12")
+ACTION_ROW = [{"text": "Присоединить к № 12", "callback_data": "attach:13:12"}]
+
+
+def test_action_buttons_go_first_and_the_link_button_second():
+    server = Server(ok({"message_id": 1}))
+
+    client_for(server).send_message(
+        42,
+        "Лист?",
+        link="https://receipts.example/ui/#/documents/12",
+        link_as_button=True,
+        actions=[ATTACH],
+    )
+
+    assert server.body()["reply_markup"]["inline_keyboard"] == [
+        ACTION_ROW,
+        [
+            {
+                "text": "Открыть в веб-приложении",
+                "url": "https://receipts.example/ui/#/documents/12",
+            }
+        ],
+    ]
+
+
+def test_action_buttons_stay_when_the_link_goes_into_the_text():
+    server = Server(
+        refusal(400, "Bad Request: BUTTON_URL_INVALID"), ok({"message_id": 1})
+    )
+
+    client_for(server).send_message(
+        42,
+        "Лист?",
+        link="http://box.example/ui/",
+        link_as_button=True,
+        actions=[ATTACH],
+    )
+
+    resent = server.body(1)
+    assert resent["reply_markup"] == {"inline_keyboard": [ACTION_ROW]}
+    assert resent["text"].endswith("http://box.example/ui/")
+
+
+def test_a_button_press_is_answered_once_without_retries():
+    server = Server(refusal(502, "Bad Gateway"))
+
+    with pytest.raises(TelegramError):
+        client_for(server).answer_callback("cb1", "Готово")
+
+    assert len(server.requests) == 1
+    assert server.body() == {"callback_query_id": "cb1", "text": "Готово"}
+
+
 @pytest.mark.parametrize(
     "description",
     [
@@ -188,7 +242,7 @@ def test_five_failures_open_the_circuit_breaker():
     assert len(server.requests) == 5
 
 
-def test_get_updates_asks_for_messages_from_the_offset_without_retries():
+def test_get_updates_asks_for_messages_and_button_presses_without_retries():
     update = {"update_id": 11, "message": {}}
     server = Server(ok([update]))
 
@@ -196,7 +250,7 @@ def test_get_updates_asks_for_messages_from_the_offset_without_retries():
     assert server.body() == {
         "offset": 11,
         "timeout": 30,
-        "allowed_updates": ["message"],
+        "allowed_updates": ["message", "callback_query"],
     }
 
     broken = Server(httpx.Response(500))

@@ -4,7 +4,7 @@
 import itertools
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -115,6 +115,8 @@ class SentMessage:
     text: str
     reply_to: int | None
     button_url: str | None
+    # Кнопки-действия: (текст, callback_data).
+    actions: list[tuple[str, str]] = field(default_factory=list)
 
 
 class FakeTelegram:
@@ -131,6 +133,9 @@ class FakeTelegram:
         # Метод или «download» -> очередь ответов, которые уйдут вместо настоящих.
         self.failures: dict[str, list[httpx.Response | Exception]] = {}
         self.reject_buttons = False
+        # Ответы на нажатия кнопок: (callback_query_id, текст).
+        self.answered: list[tuple[str, str | None]] = []
+        self._callback_ids = itertools.count(1)
         # Выполняется на каждый sendMessage до записи: тесты останавливают отправку.
         self.on_send: Callable[[dict], None] = lambda body: None
         self._update_ids = itertools.count(1)
@@ -173,6 +178,26 @@ class FakeTelegram:
         if media_group_id is not None:
             message["media_group_id"] = media_group_id
         update = {"update_id": next(self._update_ids), "message": message}
+        self.updates.append(update)
+        return update
+
+    def callback(
+        self, data: str, *, user_id: int = 500, message_id: int = 1001
+    ) -> dict:
+        """Нажатие кнопки-действия под сообщением бота message_id."""
+        update = {
+            "update_id": next(self._update_ids),
+            "callback_query": {
+                "id": f"cb{next(self._callback_ids)}",
+                "from": {"id": user_id, "is_bot": False, "username": "nurlan"},
+                "message": {
+                    "message_id": message_id,
+                    "date": 1_764_000_000,
+                    "chat": {"id": user_id, "type": "private"},
+                },
+                "data": data,
+            },
+        }
         self.updates.append(update)
         return update
 
@@ -293,27 +318,36 @@ class FakeTelegram:
             }
         )
 
+    def _answerCallbackQuery(self, body: dict) -> httpx.Response:
+        self.answered.append((body["callback_query_id"], body.get("text")))
+        return self._ok(True)
+
     def _sendMessage(self, body: dict) -> httpx.Response:
         self.on_send(body)
         button = None
-        if "reply_markup" in body:
-            button = body["reply_markup"]["inline_keyboard"][0][0]["url"]
-            if self.reject_buttons:
-                return httpx.Response(
-                    400,
-                    json={
-                        "ok": False,
-                        "error_code": 400,
-                        "description": "Bad Request: inline keyboard button URL is "
-                        "invalid",
-                    },
-                )
+        actions: list[tuple[str, str]] = []
+        for buttons in body.get("reply_markup", {}).get("inline_keyboard", []):
+            for item in buttons:
+                if "url" in item:
+                    button = item["url"]
+                else:
+                    actions.append((item["text"], item["callback_data"]))
+        if button is not None and self.reject_buttons:
+            return httpx.Response(
+                400,
+                json={
+                    "ok": False,
+                    "error_code": 400,
+                    "description": "Bad Request: inline keyboard button URL is invalid",
+                },
+            )
         self.sent.append(
             SentMessage(
                 chat_id=body["chat_id"],
                 text=body["text"],
                 reply_to=body.get("reply_parameters", {}).get("message_id"),
                 button_url=button,
+                actions=actions,
             )
         )
         return self._ok({"message_id": 1000 + len(self.sent)})

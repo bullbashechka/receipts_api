@@ -26,6 +26,7 @@ from db import (
     delay_notification,
     fetch_document,
     fetch_notification,
+    fetch_sheet_target,
     fetch_telegram_link,
     mark_notification_sent,
     save_audit,
@@ -53,6 +54,8 @@ MAX_DELAY = 600.0
 EXPIRE_AFTER_SECONDS = 72 * 60 * 60
 # Пока автомат защиты открыт, уведомление откладывается без расхода попытки.
 BREAKER_DELAY = 30.0
+# Сводка второго листа ждёт, пока распознается и будет сообщён его документ.
+SHEET_WAIT = 5
 
 
 def jitter() -> float:
@@ -66,6 +69,15 @@ class Outgoing:
     text: str
     link: str | None = None
     reply_to: int | None = None
+    # Кнопки-действия: (текст, callback_data).
+    actions: tuple[tuple[str, str], ...] = ()
+
+
+class _Wait:
+    """Сводку отправлять рано: она подождёт, не тратя попытку."""
+
+
+_WAIT = _Wait()
 
 
 def send_reply_now(notification_id: int) -> None:
@@ -130,6 +142,9 @@ def _deliver(item: Notification) -> None:
         return
 
     outgoing = _reply_of(item) if item.kind == "reply" else _summary_of(item)
+    if isinstance(outgoing, _Wait):
+        _postpone(item, SHEET_WAIT, None, count_attempt=False)
+        return
     if outgoing is None:
         with pool.connection() as conn:
             close_notification(conn, item.id, "cancelled")
@@ -144,9 +159,13 @@ def _reply_of(item: Notification) -> Outgoing:
     return Outgoing(item.chat_id, item.text, item.button_url, item.reply_to_message_id)
 
 
-def _summary_of(item: Notification) -> Outgoing | None:
+def _summary_of(item: Notification) -> Outgoing | _Wait | None:
     """Сводка по состоянию документа сейчас в чат привязки. None, если она уже не нужна:
-    Telegram отключён, документ удалён, подтверждён или снова распознаётся."""
+    Telegram отключён, документ удалён, подтверждён или снова распознаётся.
+
+    Лист без шапки (второй лист накладной, снятый отдельно) сообщается после своего
+    документа: пока тот распознаётся или его сводка не ушла, сводка листа ждёт (_WAIT). Потом
+    вместо пустой сводки приходит вопрос с кнопкой «Присоединить»."""
     if item.user_id is None or item.document_id is None:
         raise RuntimeError("у сводки нет владельца или документа")
 
@@ -155,11 +174,35 @@ def _summary_of(item: Notification) -> Outgoing | None:
         document = fetch_document(
             conn=conn, document_id=item.document_id, user_id=item.user_id
         )
+        sheet_of = (
+            fetch_sheet_target(conn, item.document_id) if document is not None else None
+        )
+        target = (
+            fetch_document(
+                conn=conn, document_id=sheet_of.target_id, user_id=item.user_id
+            )
+            if sheet_of is not None
+            else None
+        )
 
     if link is None or document is None:
         return None
     if document.status not in (Status.NEEDS_REVIEW, Status.FAILED):
         return None
+
+    if sheet_of is not None and target is not None:
+        if sheet_of.summary_pending or target.status in (
+            Status.UPLOADED,
+            Status.PROCESSING,
+        ):
+            return _WAIT
+        if target.status in (Status.NEEDS_REVIEW, Status.FAILED):
+            return Outgoing(
+                link.chat_id,
+                telegram_texts.sheet_message(document, target),
+                telegram_texts.document_url(target.id),
+                actions=(telegram_texts.attach_button(document.id, target.id),),
+            )
 
     return Outgoing(
         link.chat_id,
@@ -183,6 +226,7 @@ def _attempt(
             reply_to=outgoing.reply_to,
             link=outgoing.link,
             link_as_button=telegram_texts.links_as_buttons(),
+            actions=outgoing.actions,
             retry=retry,
             deadline=deadline,
         )

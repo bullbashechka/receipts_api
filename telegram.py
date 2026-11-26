@@ -154,7 +154,10 @@ class TelegramClient:
     def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]:
         """Новые сообщения боту. Ждёт их до `timeout` секунд. Подтверждает Telegram всё,
         что раньше `offset`."""
-        body: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message"]}
+        body: dict[str, Any] = {
+            "timeout": timeout,
+            "allowed_updates": ["message", "callback_query"],
+        }
         if offset is not None:
             body["offset"] = offset
         result = self._post("getUpdates", body, timeout=timeout + self._timeout)
@@ -170,11 +173,14 @@ class TelegramClient:
         reply_to: int | None = None,
         link: str | None = None,
         link_as_button: bool = False,
+        actions: Sequence[tuple[str, str]] = (),
         retry: bool = True,
         deadline: Deadline | None = None,
     ) -> None:
         """Отправляет сообщение с разметкой HTML (значения в `text` уже экранированы).
-        Ссылка идёт кнопкой или текстом; отклонённую кнопку заменяет ссылка в тексте."""
+        Ссылка идёт кнопкой или текстом; отклонённую кнопку заменяет ссылка в тексте.
+        `actions` это кнопки-действия (текст, callback_data) первым рядом: адрес им не нужен,
+        поэтому они остаются и тогда, когда ссылка идёт текстом."""
         body: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
@@ -199,11 +205,21 @@ class TelegramClient:
                 deadline=deadline,
             )
 
+        rows: list[list[dict[str, str]]] = []
+        if actions:
+            rows.append(
+                [{"text": label, "callback_data": data} for label, data in actions]
+            )
+        if rows:
+            with_link_in_text |= {"reply_markup": {"inline_keyboard": rows}}
+
         if link is None or not link_as_button:
             send(with_link_in_text)
             return
 
-        button = {"inline_keyboard": [[{"text": OPEN_IN_APP, "url": link}]]}
+        button = {
+            "inline_keyboard": [*rows, [{"text": OPEN_IN_APP, "url": link}]],
+        }
         try:
             send(body | {"reply_markup": button})
         except TelegramError as error:
@@ -214,6 +230,14 @@ class TelegramClient:
                 extra={"external_service": "telegram", "stage": "send"},
             )
             send(with_link_in_text)
+
+    def answer_callback(self, callback_id: str, text: str | None = None) -> None:
+        """Ответ на нажатие кнопки: без него у человека крутятся часики на кнопке. Без
+        повторов: ответ нужен сразу, через несколько секунд Telegram его уже не примет."""
+        body: dict[str, Any] = {"callback_query_id": callback_id}
+        if text:
+            body["text"] = text
+        self._guarded(lambda: self._post("answerCallbackQuery", body), retry=False)
 
     def fetch_file(self, file_id: str, *, limit: int) -> bytes:
         """Содержимое файла сообщения: getFile и скачивание, всё вместе до трёх попыток.

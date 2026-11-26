@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+from conftest import FIRST_SHEET, SECOND_SHEET
 from fakes import FakeTelegram, extraction
 from fastapi.testclient import TestClient
 from make_files import jpeg, pdf
 from test_bot import Clock, link
-from test_recognition_pipeline import HEADER, LINES
+from test_recognition_pipeline import HEADER, LINES, jobs_by_document
 
 import bot
 import deps
@@ -622,3 +623,78 @@ def test_the_worker_sends_notifications_while_it_runs(fake_telegram, recognized)
         thread.join(timeout=30)
 
     assert len(fake_telegram.sent) == 1
+
+
+# --- второй лист накладной: сводка ждёт накладную и предлагает присоединить лист ---
+
+
+def send_sheet(
+    fake: FakeTelegram, telegram_bot: bot.Bot, sql, size: tuple[int, int]
+) -> int:
+    fake.photo(jpeg(size[0], size[1], color=(9, 9, 9)))
+    telegram_bot.poll_once()
+    ((document_id,),) = sql("SELECT max(id) FROM documents")
+    return document_id
+
+
+@pytest.fixture
+def invoice_and_sheet(fake_telegram, telegram_bot, sql, sheets) -> tuple[int, int]:
+    """Накладная и её второй лист из Telegram, оба ещё в очереди."""
+    invoice = send_sheet(fake_telegram, telegram_bot, sql, FIRST_SHEET)
+    sheet = send_sheet(fake_telegram, telegram_bot, sql, SECOND_SHEET)
+    fake_telegram.sent.clear()
+    return invoice, sheet
+
+
+def sheet_row(sql, document_id: int) -> tuple:
+    ((status, attempts, wait),) = sql(
+        "SELECT status, attempts, extract(epoch FROM next_attempt_at - now())::float "
+        "FROM notifications_outbox WHERE kind <> 'reply' AND document_id = %s",
+        (document_id,),
+    )
+    return status, attempts, round(wait)
+
+
+def test_the_summary_of_a_sheet_waits_until_its_document_is_reported(
+    fake_telegram, invoice_and_sheet, sql
+):
+    invoice, sheet = invoice_and_sheet
+    jobs = jobs_by_document()
+
+    # Лист распознан раньше накладной: его сводка ждёт.
+    worker.handle_job(jobs[sheet])
+    notifications.send_due()
+    assert fake_telegram.sent == []
+    assert sheet_row(sql, sheet) == ("pending", 0, notifications.SHEET_WAIT)
+
+    worker.handle_job(jobs[invoice])
+    for _ in range(3):
+        make_due(sql)
+        notifications.send_due()
+
+    first, second = fake_telegram.sent
+    assert "Номер: 0098" in first.text
+    assert f"второй лист документа № {invoice}" in second.text
+    assert second.actions == [
+        (f"Присоединить к № {invoice}", f"attach:{sheet}:{invoice}")
+    ]
+    # Ожидание попыток не тратит: на счету только сама отправка.
+    assert sheet_row(sql, sheet)[:2] == ("sent", 1)
+
+
+def test_a_sheet_next_to_a_confirmed_document_gets_an_ordinary_summary(
+    fake_telegram, invoice_and_sheet, sql, process_jobs
+):
+    invoice, _ = invoice_and_sheet
+    process_jobs()
+    sql("UPDATE documents SET status = 'verified' WHERE id = %s", (invoice,))
+    sql(
+        "UPDATE notifications_outbox SET status = 'sent' WHERE document_id = %s",
+        (invoice,),
+    )
+
+    notifications.send_due()
+
+    (message,) = fake_telegram.sent
+    assert "Тип документа не определён" in message.text
+    assert message.actions == []

@@ -2,51 +2,17 @@
 становится следующими страницами документа, а не отдельной записью. Подсказка «похоже на
 продолжение» и действие POST /documents/{id}/attach."""
 
-import struct
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from fakes import FakeLLM, FakeLuna6, extraction
+from conftest import FIRST_SHEET, SECOND_SHEET
 from fastapi.testclient import TestClient
 from make_files import jpeg
 from test_recognition_ocr import drain
 
 import limits
 from deps import storage
-from llm import Classification
-
-# Первый лист: шапка формы З-2 с номером и датой.
-FIRST_SHEET_TEXT = (
-    "Форма З-2\nНАКЛАДНАЯ НА ОТПУСК ЗАПАСОВ НА СТОРОНУ\nНомер документа 0098\n"
-    "Дата составления 15.12.2025\nподлежит отпуску\nотпущено"
-)
-# Второй лист: только хвост с подписями, ни номера, ни даты, ни суммы.
-SECOND_SHEET_TEXT = "подпись расшифровка подписи"
-
-FIRST_SHEET = (64, 48)
-SECOND_SHEET = (90, 60)
-
-
-def png_width(png: bytes) -> int:
-    return struct.unpack(">I", png[16:20])[0]
-
-
-@pytest.fixture
-def sheets(fake_luna6: FakeLuna6, fake_llm: FakeLLM) -> None:
-    """luna6 читает лист по его ширине: так тексты не зависят от порядка чтения страниц."""
-    fake_luna6.responder = lambda png: (
-        SECOND_SHEET_TEXT if png_width(png) == SECOND_SHEET[0] else FIRST_SHEET_TEXT
-    )
-    fake_llm.classification = Classification("unknown", 0.9)
-    fake_llm.answer = extraction(
-        "z2",
-        {
-            "org_name": ("ТОО Digital Steppe Systems", 0.9),
-            "doc_number": ("0098", 0.9),
-            "doc_date": ("2025-12-15", 0.9),
-        },
-    )
 
 
 def upload(client: TestClient, size: tuple[int, int], color=(200, 30, 30)) -> int:

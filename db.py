@@ -417,16 +417,16 @@ def _headerless(alias: str) -> str:
 CONTINUATION_WINDOW = timedelta(minutes=10)
 
 
-def _fetch_continuations(
+def _continuation_targets(
     cur: psycopg.Cursor[dict[str, Any]], document_ids: list[int]
-) -> dict[int, int]:
-    """Для листов без шапки: документ, продолжением которого лист похож. Это ближайший
-    предыдущий документ того же пользователя из того же источника, загруженный незадолго до
-    листа, который сам не лист без шапки (так третий лист указывает на первый, а не на второй).
-    Подсказки нет, если этот документ нельзя дополнить: он подтверждён или распознаётся."""
+) -> dict[int, tuple[int, str]]:
+    """Для листов без шапки: документ, продолжением которого лист похож, и его статус. Это
+    ближайший предыдущий документ того же пользователя из того же источника, загруженный
+    незадолго до листа, который сам не лист без шапки (так третий лист указывает на первый,
+    а не на второй)."""
     cur.execute(
         f"""
-        SELECT s.id, t.id AS target_id
+        SELECT s.id, t.id AS target_id, t.status AS target_status
         FROM documents s
         CROSS JOIN LATERAL (
             SELECT p.id, p.status
@@ -438,11 +438,58 @@ def _fetch_continuations(
             LIMIT 1
         ) t
         WHERE s.id = ANY(%s) AND {_headerless("s")}
-            AND t.status IN ('needs_review', 'failed')
         """,
         (CONTINUATION_WINDOW, document_ids),
     )
-    return {row["id"]: row["target_id"] for row in cur.fetchall()}
+    return {
+        row["id"]: (row["target_id"], row["target_status"]) for row in cur.fetchall()
+    }
+
+
+def _fetch_continuations(
+    cur: psycopg.Cursor[dict[str, Any]], document_ids: list[int]
+) -> dict[int, int]:
+    """Подсказка «похоже на продолжение»: только если документ можно дополнить, то есть он
+    «требует проверки» или «ошибка обработки», а не подтверждён и не распознаётся."""
+    return {
+        sheet_id: target_id
+        for sheet_id, (target_id, status) in _continuation_targets(
+            cur, document_ids
+        ).items()
+        if status in ("needs_review", "failed")
+    }
+
+
+@dataclass(frozen=True)
+class SheetTarget:
+    """Документ, продолжением которого похож лист, для сводки в Telegram."""
+
+    target_id: int
+    status: str
+    # У документа есть неотправленная сводка: лист сообщается после неё.
+    summary_pending: bool
+
+
+def fetch_sheet_target(
+    conn: psycopg.Connection, document_id: int
+) -> SheetTarget | None:
+    """Если документ это лист без шапки: его документ при любом статусе. Иначе None."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        found = _continuation_targets(cur, [document_id]).get(document_id)
+        if found is None:
+            return None
+        target_id, status = found
+        cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM notifications_outbox
+                WHERE document_id = %s AND kind <> 'reply' AND status = 'pending'
+            ) AS pending
+            """,
+            (target_id,),
+        )
+        row = cur.fetchone()
+    return SheetTarget(target_id, status, bool(row and row["pending"]))
 
 
 # --- листы документа: файлы присоединённых документов, следующие страницы ---
