@@ -131,6 +131,34 @@ def test_a_z2_total_row_without_vat_gives_its_only_amount():
     assert header("Итого: 12 000,00", "z2")["total_amount_with_vat"][0] == "12000.00"
 
 
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (" | Итого |  |  |  | 87 |  | 79 550,00 | Без НДС", "79550.00"),
+        (" | Итого |  |  |  | 92,5 |  | 462 375,00 | 63 775,86", "462375.00"),
+    ],
+    ids=["without vat", "with vat"],
+)
+def test_a_z2_total_row_in_table_cells_gives_the_amount(row, expected):
+    # Так luna6 пишет таблицу: ячейки через « | », первая ячейка строки «Итого» пустая.
+    assert header(row, "z2")["total_amount_with_vat"][0] == expected
+
+
+def test_a_fractional_quantity_does_not_glue_onto_the_amount():
+    # «92,5 462 375,00»: после запятой количества сумма не начинается.
+    text = "Итого 92,5 462 375,00 63 775,86"
+
+    assert header(text, "z2")["total_amount_with_vat"][0] == "462375.00"
+
+
+def test_the_z2_header_in_table_cells_gives_number_and_date():
+    text = "Номер документа | Дата составления\n47 | 03.11.2026"
+
+    found = header(text, "z2")
+    assert found["doc_number"][0] == "47"
+    assert found["doc_date"][0] == "2026-11-03"
+
+
 def test_the_z2_date_follows_its_heading():
     text = "Дата составления 15.12.2025\nТТН от 01.12.2025"
 

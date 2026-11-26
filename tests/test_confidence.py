@@ -77,6 +77,32 @@ def test_spans_of_amounts_on_separate_lines_cover_each_cell():
     assert fragments("money", "1404000.00", TABLE_BY_CELLS) == ["1 404 000,00"]
 
 
+# Так luna6 пишет таблицу по luna6.INSTRUCTION: строка таблицы на строке, ячейки через « | ».
+TABLE_WITH_BARS = (
+    "1 | Бумага офисная А4 | КТ-101 | пачка | 25 | 25 | 2 390,00 | 59 750,00 | Без НДС\n"
+    " | Итого |  |  |  | 87 |  | 79 550,00 | Без НДС"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("quantity", "25"),
+        ("quantity", "87"),
+        ("money", "2390.00"),
+        ("money", "59750.00"),
+        ("money", "79550.00"),
+    ],
+    ids=["quantity", "total quantity", "price", "amount", "total"],
+)
+def test_numbers_in_cells_separated_by_a_bar_are_not_glued_together(kind, value):
+    assert score(value, kind, pages(TABLE_WITH_BARS)) == 0.95
+
+
+def test_spans_of_amounts_in_cells_separated_by_a_bar_cover_each_cell():
+    assert fragments("money", "79550.00", TABLE_WITH_BARS) == ["79 550,00"]
+
+
 @pytest.mark.parametrize(
     "text",
     [
