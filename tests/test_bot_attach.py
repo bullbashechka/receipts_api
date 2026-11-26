@@ -137,3 +137,39 @@ def test_a_button_press_is_handled_once(fake_telegram, telegram_bot, pair, sql):
     assert sql(
         "SELECT count(*) FROM document_audit WHERE action = 'sheet_attached'"
     ) == [(1,)]
+
+
+def summaries(sql) -> list[tuple]:
+    return sql(
+        "SELECT document_id, event_key, status FROM notifications_outbox "
+        "WHERE kind <> 'reply' ORDER BY id"
+    )
+
+
+def test_after_attaching_from_telegram_the_document_is_reported_again(
+    fake_telegram, telegram_bot, pair, sql, process_jobs
+):
+    invoice, sheet = pair
+    before = summaries(sql)
+    press(fake_telegram, telegram_bot, f"attach:{sheet}:{invoice}")
+
+    process_jobs()
+
+    assert summaries(sql)[len(before) :] == [(invoice, "result:2", "pending")]
+
+
+def test_after_attaching_in_the_web_app_no_summary_is_added(
+    client: TestClient, telegram_bot, pair, sql, process_jobs
+):
+    invoice, sheet = pair
+    before = summaries(sql)
+    version = client.get(f"/documents/{sheet}").json()["version"]
+    response = client.post(
+        f"/documents/{sheet}/attach", json={"version": version, "target_id": invoice}
+    )
+    assert response.status_code == 200
+
+    process_jobs()
+
+    new = [row for row in summaries(sql) if row not in before]
+    assert all(document_id != invoice for document_id, _, _ in new)

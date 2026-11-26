@@ -2275,19 +2275,33 @@ def save_result_notification(
     conn: psycopg.Connection, document_id: int, kind: str
 ) -> None:
     """Сводка о результате распознавания в той же транзакции, что и смена статуса
-    (PRD §7.2). Только после первого распознавания (после «Распознать заново» и смены типа
-    в вебе сводки нет) и только для документа из Telegram, пока у владельца есть привязка.
-    Чат не записывается: он берётся из привязки в момент отправки."""
+    (PRD §7.2). После первого распознавания (после «Распознать заново» и смены типа в вебе
+    сводки нет) и после распознавания, которое запустил сам бот (лист присоединён кнопкой в
+    Telegram: запись «распознан заново» с via = telegram для этого прогона). Только для
+    документа из Telegram, пока у владельца есть привязка. Ключ первой сводки result,
+    следующих result:<прогон>. Чат не записывается: он берётся из привязки в момент
+    отправки."""
     conn.execute(
         """
         INSERT INTO notifications_outbox (user_id, document_id, event_key, kind)
-        SELECT d.user_id, d.id, 'result', %s
+        SELECT d.user_id, d.id,
+               CASE WHEN d.run_number = 1 THEN 'result'
+                    ELSE 'result:' || d.run_number END,
+               %s
         FROM documents d
         JOIN telegram_links l ON l.user_id = d.user_id
-        WHERE d.id = %s AND d.source = 'telegram' AND d.run_number = 1
-          AND NOT EXISTS (
-              SELECT 1 FROM document_audit a
-              WHERE a.document_id = d.id AND a.action = 'type_changed'
+        WHERE d.id = %s AND d.source = 'telegram'
+          AND (
+              (d.run_number = 1 AND NOT EXISTS (
+                  SELECT 1 FROM document_audit a
+                  WHERE a.document_id = d.id AND a.action = 'type_changed'
+              ))
+              OR EXISTS (
+                  SELECT 1 FROM document_audit a
+                  WHERE a.document_id = d.id AND a.action = 'reprocessed'
+                    AND a.details ->> 'via' = 'telegram'
+                    AND (a.details ->> 'run_number')::int = d.run_number
+              )
           )
         ON CONFLICT (document_id, event_key) DO NOTHING
         """,
