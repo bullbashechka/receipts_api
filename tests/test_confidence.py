@@ -101,6 +101,33 @@ def test_a_date_is_found_in_the_usual_formats(text):
     assert score("2025-12-15", "date", pages(text)) == 0.95
 
 
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        ("2025-12-12", "По доверенности № 75 от «12» декабря 20 25 года выданной"),
+        ("2026-11-03", "от «03» ноября 2026 года"),
+        ("2026-11-03", "3 Ноября 2026"),
+        ("2026-11-19", "от «19» ноября 26 года"),
+    ],
+    ids=["form-with-split-year", "quoted-day", "plain", "short-year"],
+)
+def test_a_date_with_the_month_in_words_is_found(value, text):
+    assert score(value, "date", pages(text)) == 0.95
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "от «13» декабря 20 25 года",
+        "от «12» ноября 20 25 года",
+        "от «12» декабря 20 24",
+    ],
+    ids=["other-day", "other-month", "other-year"],
+)
+def test_a_date_in_words_with_other_values_is_doubtful(text):
+    assert score("2025-12-12", "date", pages(text)) == 0.6
+
+
 def test_a_date_that_is_not_in_the_text_is_doubtful():
     assert score("2025-12-15", "date", pages("16.12.2025")) == 0.6
 

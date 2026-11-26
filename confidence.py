@@ -183,6 +183,23 @@ def _amount_pattern(value: str) -> re.Pattern[str] | None:
     return re.compile(start + r"(?:[.,]0{1,3})?(?!\d|[.,]\d)")
 
 
+# Месяц словом в родительном падеже: «12» декабря 2025 (доверенность на бланке З-2).
+_MONTHS_GENITIVE = (
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+)
+
+
 def _date_patterns(value: str) -> list[re.Pattern[str]]:
     try:
         moment = datetime.fromisoformat(value)
@@ -190,12 +207,20 @@ def _date_patterns(value: str) -> list[re.Pattern[str]]:
         return []
     day, month, year = f"{moment.day:02d}", f"{moment.month:02d}", moment.year
     short = f"{year % 100:02d}"
+    century = f"{year // 100:02d}"
     forms = (
         rf"{day}[.\-/]{month}[.\-/]{year}",
         rf"{day}[.\-/]{month}[.\-/]{short}",
         rf"{year}-{month}-{day}",
     )
-    return [re.compile(rf"(?<!\d){form}(?!\d)") for form in forms]
+    patterns = [re.compile(rf"(?<!\d){form}(?!\d)") for form in forms]
+    # «12» декабря 20 25: на бланке век напечатан, а последние цифры года вписаны отдельно.
+    in_words = (
+        rf"(?<!\d)«?\s*0?{moment.day}\s*»?\s*{_MONTHS_GENITIVE[moment.month - 1]}"
+        rf"\s+(?:{century}\s*)?{short}(?!\d)"
+    )
+    patterns.append(re.compile(in_words, re.IGNORECASE))
+    return patterns
 
 
 def _time_pattern(value: str) -> re.Pattern[str] | None:
