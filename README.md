@@ -152,6 +152,7 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | POST | /documents/{id}/type | Choose the type (`receipt` or `z2`) of a document that needs review or failed; if its text is known, the fields are extracted again from it without new OCR | yes |
 | POST | /documents/{id}/reprocess | Recognise again: queues the document, keeps what you corrected and extracts the rest anew | yes |
 | POST | /documents/reprocess-degraded | Recognise again all your documents that were read by the fallback OCR or parsed by rules | yes |
+| POST | /documents/{id}/attach | Attach the document (a second sheet photographed separately) to another one as its next pages; the other document is recognised again | yes |
 | POST | /documents/{id}/manual | Open a document whose processing failed for manual entry | yes |
 | GET | /documents/{id}/file | Download the original file | yes |
 | GET | /documents/{id}/pages/{n}/image | A page as PNG, `variant=original` or `processed` | yes |
@@ -493,6 +494,8 @@ A worker takes each uploaded document through these stages and saves the result 
 7. **Checks** run as for any document, with three added ones: `QR_MATCH` (the receipt against its QR code), `RETURN_RECEIPT` (a return receipt would be counted as spending) and `MULTIPLE_DOCUMENTS` (the file seems to hold more than one document).
 
 The slow-service budget: 45 seconds to read the text and 45 to detect the type and parse; when it is spent the fallback starts at once, so a document never waits for minutes for a sluggish service.
+
+A second sheet of an invoice photographed on its own becomes a separate document without a type, number, date or total. Such a sheet gets `continuation_of`: the document uploaded just before it (within 10 minutes, same source), and the card offers «Присоединить к № N». `POST /documents/{id}/attach` with `{"version": 3, "target_id": 12}` moves its file to document 12 as the next pages, deletes the sheet (its snapshot stays in the journal) and recognises document 12 again, keeping your edits. Uploading the same sheet file again is a duplicate of document 12.
 
 "Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends the documents that were read in a fallback mode through the main pipeline again and answers `{count, total, document_ids}` (`count` is smaller than `total` if there wasn't enough room in processing).
 
