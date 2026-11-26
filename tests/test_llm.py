@@ -257,6 +257,17 @@ def test_blank_values_become_none_and_confidence_is_clamped():
     assert result.header["rnm"] == ("600400123456", 0.0)
 
 
+@pytest.mark.parametrize(
+    "word", ["null", "NULL", "None"], ids=["null", "upper", "none"]
+)
+def test_the_word_null_instead_of_null_is_an_empty_value(word):
+    answer = receipt_answer(total=(word, 0.9))
+
+    result = client_for(Server(says(answer))).extract("receipt", "текст")
+
+    assert result.header["total"] == (None, 0.9)
+
+
 def test_an_extraction_survives_a_round_trip_through_json():
     answer = receipt_answer(total=("1050.00", 0.9))
     result = client_for(Server(says(answer))).extract("receipt", "текст")
