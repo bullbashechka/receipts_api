@@ -22,8 +22,12 @@ _TOTAL_KEYWORDS = ("итого", "итог", "к оплате", "всего", "�
 # Строки про НДС не итог документа.
 _VAT_WORDS = ("ндс", "ққс", "в том числе", "в т.ч")
 
-# Деньги с копейками: «1 050,00», «1050.50», неразрывный пробел между разрядами.
-_MONEY = r"\d{1,3}(?:[\s ]\d{3})+[.,]\d{2}(?!\d)|\d+[.,]\d{2}(?!\d)"
+# Деньги с копейками: «1 050,00», «1050.50», неразрывный пробел между разрядами. Сумма не
+# начинается внутри числа: в «92,5 462 375,00» это 462 375,00, а не 5 462 375,00.
+_MONEY = r"(?<![\d.,])(?:\d{1,3}(?:[\s ]\d{3})+[.,]\d{2}|\d+[.,]\d{2})(?!\d)"
+
+# Разделитель ячеек таблицы в тексте luna6 (luna6.INSTRUCTION).
+_CELL = "|"
 
 _DMY = re.compile(r"(?<!\d)(\d{2})[.\-](\d{2})[.\-](\d{4}|\d{2})(?!\d)")
 _YMD = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)")
@@ -72,15 +76,22 @@ def _total(text: str) -> str | None:
     return None
 
 
+def _cells(line: str) -> list[str]:
+    """Непустые ячейки строки таблицы; строка без разделителей это одна ячейка."""
+    return [cell.strip() for cell in line.split(_CELL) if cell.strip()]
+
+
 def _z2_total(text: str) -> str | None:
     """Строка «Итого» накладной: графа 8 (сумма с НДС) больше графы 9 (сумма НДС), поэтому
-    берётся наибольшее денежное значение строки."""
+    берётся наибольшее денежное значение строки. Суммы ищутся в каждой ячейке отдельно."""
     for line in _lines(text):
-        if not line.lower().startswith("итого"):
+        cells = _cells(line)
+        if not cells or not cells[0].lower().startswith("итого"):
             continue
         amounts = [
             amount
-            for found in re.finditer(_MONEY, line)
+            for cell in cells
+            for found in re.finditer(_MONEY, cell)
             if (amount := _money(found.group())) is not None
         ]
         if amounts:
