@@ -1,6 +1,7 @@
 import itertools
 import os
 import secrets
+import struct
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -13,9 +14,10 @@ import pytest
 import redis
 from alembic import command
 from alembic.config import Config
-from fakes import FakeLLM, FakeLuna6
+from fakes import FakeLLM, FakeLuna6, FakeTelegram, extraction
 from fastapi.testclient import TestClient
 
+import deps
 from api import app
 from config import DATABASE_URL, REDIS_URL
 from deps import job_queue, storage
@@ -46,8 +48,8 @@ def client() -> Iterator[TestClient]:
 def clean_db() -> Iterator[None]:
     with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
         cur.execute(
-            "TRUNCATE documents, document_audit, categories, users "
-            "RESTART IDENTITY CASCADE"
+            "TRUNCATE documents, document_audit, categories, users, telegram_updates, "
+            "telegram_state, notifications_outbox RESTART IDENTITY CASCADE"
         )
     yield
 
@@ -76,6 +78,48 @@ def fake_llm(monkeypatch) -> FakeLLM:
 
     fake = FakeLLM()
     monkeypatch.setattr(worker, "llm_client", fake)
+    return fake
+
+
+# Накладная на двух листах, снятых отдельно. Первый лист: шапка формы З-2 с номером и датой.
+FIRST_SHEET_TEXT = (
+    "Форма З-2\nНАКЛАДНАЯ НА ОТПУСК ЗАПАСОВ НА СТОРОНУ\nНомер документа 0098\n"
+    "Дата составления 15.12.2025\nподлежит отпуску\nотпущено"
+)
+# Второй лист: только хвост с подписями, ни номера, ни даты, ни суммы.
+SECOND_SHEET_TEXT = "подпись расшифровка подписи"
+# Размеры фото листов: по ширине страницы подменённая luna6 узнаёт лист.
+FIRST_SHEET = (64, 48)
+SECOND_SHEET = (90, 60)
+
+
+@pytest.fixture
+def sheets(fake_luna6: FakeLuna6, fake_llm: FakeLLM) -> None:
+    """luna6 читает лист по ширине страницы: так тексты не зависят от порядка чтения
+    страниц. LLM извлекает поля накладной, а лист без признаков остаётся без типа."""
+    from llm import Classification
+
+    def responder(png: bytes) -> str:
+        width = struct.unpack(">I", png[16:20])[0]
+        return SECOND_SHEET_TEXT if width == SECOND_SHEET[0] else FIRST_SHEET_TEXT
+
+    fake_luna6.responder = responder
+    fake_llm.classification = Classification("unknown", 0.9)
+    fake_llm.answer = extraction(
+        "z2",
+        {
+            "org_name": ("ТОО Digital Steppe Systems", 0.9),
+            "doc_number": ("0098", 0.9),
+            "doc_date": ("2025-12-15", 0.9),
+        },
+    )
+
+
+@pytest.fixture(autouse=True)
+def fake_telegram(monkeypatch) -> FakeTelegram:
+    """Bot API подменён целиком: настоящих запросов в Telegram тесты не делают."""
+    fake = FakeTelegram()
+    monkeypatch.setattr(deps, "telegram_client", fake.client())
     return fake
 
 
@@ -234,6 +278,7 @@ def storage_down(monkeypatch) -> list[str]:
 
     monkeypatch.setattr(storage, "put", fail)
     monkeypatch.setattr(storage, "get", fail)
+    monkeypatch.setattr(storage, "copy", fail)
     return attempts
 
 

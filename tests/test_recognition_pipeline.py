@@ -2,6 +2,7 @@
 очереди как worker, подменённые luna6 и OpenAI. Приёмка этапа 4."""
 
 import socket
+import threading
 
 import make_scans as scans
 import psycopg
@@ -12,6 +13,8 @@ from make_files import jpeg
 from test_recognition_ocr import doc, drain, upload
 
 import worker
+from deps import job_queue
+from jobs import Job
 from llm import Classification, LLMError
 
 RECEIPT_TEXT = "\n".join(scans.RECEIPT_LINES)
@@ -539,3 +542,63 @@ def test_an_unexpected_llm_answer_never_reaches_the_database(
     body = doc(client, document_id)
     assert body["parse_mode"] == "rules"
     assert field(body, "total")["source"] == "ocr_rules"
+
+
+# --- дубликат среди документов, распознанных не по порядку ---
+
+
+def jobs_by_document() -> dict[int, Job]:
+    """Задания из очереди по номеру документа: тест сам решает, в каком порядке их выполнить."""
+    found: dict[int, Job] = {}
+    while batch := job_queue.read("test-worker", count=10):
+        for job in batch:
+            found[job.document_id] = job
+    return found
+
+
+def test_a_later_copy_recognized_first_is_marked_when_the_earlier_one_is_done(
+    client: TestClient, receipt_flow
+):
+    first = upload(client, jpeg(100, 80))
+    second = upload(client, jpeg(101, 80))
+    jobs = jobs_by_document()
+
+    worker.handle_job(jobs[second])
+    worker.handle_job(jobs[first])
+
+    duplicate = check(doc(client, second), "DUPLICATE")
+    assert duplicate["result"] == "failed"
+    assert duplicate["message"] == f"Похоже на дубликат документа №{first}"
+    assert check(doc(client, first), "DUPLICATE")["result"] == "passed"
+
+
+def test_copies_finished_at_the_same_moment_still_see_each_other(
+    client: TestClient, receipt_flow, monkeypatch
+):
+    first = upload(client, jpeg(100, 80))
+    second = upload(client, jpeg(101, 80))
+    jobs = jobs_by_document()
+
+    # Первый документ останавливается в конце своей транзакции, пока второй завершается.
+    inside, go_on = threading.Event(), threading.Event()
+    original = worker.save_result_notification
+
+    def paused(conn, document_id, kind):
+        if document_id == first:
+            inside.set()
+            go_on.wait(5)
+        return original(conn, document_id, kind)
+
+    monkeypatch.setattr(worker, "save_result_notification", paused)
+
+    earlier = threading.Thread(target=worker.handle_job, args=(jobs[first],))
+    earlier.start()
+    assert inside.wait(5)
+    later = threading.Thread(target=worker.handle_job, args=(jobs[second],))
+    later.start()
+    later.join(timeout=0.5)
+    go_on.set()
+    earlier.join(5)
+    later.join(5)
+
+    assert check(doc(client, second), "DUPLICATE")["result"] == "failed"

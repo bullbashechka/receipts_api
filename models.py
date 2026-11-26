@@ -13,6 +13,7 @@ from pydantic import (
 
 from documents import (
     STATUS_NAMES,
+    InputKind,
     ReceiptFields,
     ReceiptLine,
     Status,
@@ -159,11 +160,25 @@ class OcrPageOut(BaseModel):
     text: str
 
 
+class OcrMatchOut(BaseModel):
+    """Где в тексте страницы лежит текущее значение поля (для подсветки во вкладке «Текст OCR»).
+    Позиции start и end в тексте этой страницы из ответа."""
+
+    scope: str
+    line_id: int | None
+    code: str
+    page_number: int
+    start: int
+    end: int
+
+
 class OcrTextOut(BaseModel):
     """Распознанный текст документа по страницам (PRD §6.5)."""
 
     ocr_engine: str | None
     pages: list[OcrPageOut]
+    # Места текста, где лежат текущие значения полей документа.
+    matches: list[OcrMatchOut] = Field(default_factory=list)
 
 
 class RegistryOut(BaseModel):
@@ -182,6 +197,8 @@ class ReprocessDegradedOut(BaseModel):
     """Сколько документов из резервного режима отправлено на повторное распознавание."""
 
     count: int
+    # Сколько их всего: больше count, если в обработке не хватило места.
+    total: int
     document_ids: list[int]
 
 
@@ -211,6 +228,8 @@ class DocumentOut(BaseModel):
     file_format: str | None
     page_count: int | None
     run_number: int
+    # Человек менял строки: «Распознать заново» их сохранит (PRD §6.10).
+    lines_edited: bool = False
     # Причина статуса «ошибка обработки», на русском; в остальных статусах пусто.
     failure_reason: str | None
     # Чем документ распознан: luna6, tesseract или mixed; llm или rules (PRD §6.5, §6.7).
@@ -223,6 +242,8 @@ class DocumentOut(BaseModel):
     lines: list[LineOut]
     checks: list[CheckOut] = Field(default_factory=list)
     pages: list[PageOut] = Field(default_factory=list)
+    # Лист без шапки похож на продолжение этого документа: его можно присоединить к нему.
+    continuation_of: int | None = None
 
     @computed_field
     @property
@@ -289,6 +310,8 @@ class UploadResultOut(BaseModel):
     # подсказывает «Распознать заново».
     document_status: str | None
     error: str | None
+    # Отказ по лимиту: через сколько секунд тот же файл можно отправить снова.
+    retry_after: int | None = None
 
 
 class AuditEntryOut(BaseModel):
@@ -314,6 +337,15 @@ class DocumentPatch(BaseModel):
     lines: list[dict[str, Any]] | None = Field(default=None, max_length=500)
 
 
+class AttachIn(BaseModel):
+    """Присоединить документ как следующие страницы документа target_id."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    target_id: int
+
+
 class DocumentState(BaseModel):
     """Документ под блокировкой: то, что нужно знать до правки."""
 
@@ -325,3 +357,73 @@ class DocumentState(BaseModel):
     version: int
     fields: dict[str, Any]
     recognition: dict[str, Any] | None = None
+
+
+class MetaOptionOut(BaseModel):
+    value: str
+    label: str
+
+
+class MetaFieldOut(BaseModel):
+    """Поле документа для интерфейса: подпись, вид ввода, обязательность."""
+
+    code: str
+    label: str
+    kind: InputKind
+    required: bool
+    # Группа показа: только у полей шапки.
+    group: str | None = None
+    # Варианты перечисления: только у kind = enum.
+    options: list[MetaOptionOut] | None = None
+
+
+class MetaDocumentTypeOut(BaseModel):
+    name: str
+    header: list[MetaFieldOut]
+    line: list[MetaFieldOut]
+
+
+class MetaOut(BaseModel):
+    timezone: str
+    confidence_threshold: float
+    max_file_bytes: int
+    statuses: dict[str, str]
+    sources: dict[str, str]
+    # Название проверки по коду (для пройденных проверок, у которых нет текста).
+    checks: dict[str, str]
+    document_types: dict[str, MetaDocumentTypeOut]
+    # Настроен ли Telegram-бот: без него подключение в интерфейсе скрыто.
+    telegram_enabled: bool
+
+
+class TelegramLinkCodeOut(BaseModel):
+    # Ссылка t.me/<бот>?start=<код>, срок действия и QR-код этой ссылки (data:).
+    deep_link: str
+    expires_at: datetime
+    # Сколько секунд ссылка ещё действует: для обратного отсчёта без сверки часов.
+    expires_in: int
+    qr: str
+
+
+class TelegramLinkOut(BaseModel):
+    linked: bool
+    telegram_username: str | None = None
+    linked_at: datetime | None = None
+
+
+class SummaryOut(BaseModel):
+    """Сводка реестра для плиток и счётчиков (PRD §6.15). Не зависит от фильтров реестра."""
+
+    total: int
+    # Номер самого свежего документа пользователя (0, если документов нет), без фильтров.
+    latest_id: int
+    by_status: dict[str, int]
+    # Из «требует проверки»: сколько с замечаниями.
+    needs_review_with_warnings: int
+    # Проверенные в текущем месяце по часам системы (APP_TIMEZONE): «2026-11», число, сумма.
+    verified_month: str
+    verified_month_count: int
+    verified_month_total: Decimal
+    # Документы «на проверке», прочитанные в резервном режиме (то же условие, что у
+    # POST /documents/reprocess-degraded).
+    degraded_count: int

@@ -214,6 +214,11 @@ def test_a_rejected_file_does_not_stop_the_others(client: TestClient):
 # --- повторная загрузка ---
 
 
+@pytest.mark.scenario(
+    "Один файл загружен дважды",
+    "Второй раз возвращается тот же документ",
+    prd="7.6",
+)
 def test_the_same_file_twice_gives_the_same_document(client: TestClient, sql):
     content = jpeg()
     first = upload(client, ("a.jpg", content)).json()[0]
@@ -277,6 +282,11 @@ def test_deleting_a_document_allows_uploading_the_file_again(client: TestClient)
     assert second["document_id"] != first["document_id"]
 
 
+@pytest.mark.scenario(
+    "Две одновременные загрузки одного файла",
+    "Создаётся один документ",
+    prd="7.6",
+)
 def test_simultaneous_uploads_of_one_file_create_one_document(client: TestClient, sql):
     content = jpeg()
 

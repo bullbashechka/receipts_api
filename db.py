@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -40,6 +40,7 @@ from models import (
     PageOut,
     RegistryOut,
     Stat,
+    SummaryOut,
     UserLoginOut,
     UserOut,
     VatRateOut,
@@ -230,7 +231,7 @@ _REGISTRY_KEYS = (
 _DOCUMENT_COLUMNS = (
     "id, type, type_source, status, source, version, created_at, updated_at, "
     "confirmed_at, warnings_count, file_name, file_format, page_count, run_number, "
-    "last_error AS failure_reason, ocr_engine, parse_mode, recognition, "
+    "last_error AS failure_reason, ocr_engine, parse_mode, recognition, lines_edited, "
     f"fields, {', '.join(_REGISTRY_KEYS)}"
 )
 
@@ -375,6 +376,8 @@ def _documents_out(
             )
         )
 
+    continuations = _fetch_continuations(cur, list(types))
+
     documents = []
 
     for row in rows:
@@ -392,10 +395,192 @@ def _documents_out(
                 lines=lines_by_document.get(row["id"], []),
                 checks=checks_by_document.get(row["id"], []),
                 pages=pages_by_document.get(row["id"], []),
+                continuation_of=continuations.get(row["id"]),
             )
         )
 
     return documents
+
+
+# Лист без шапки: распознанный документ из файла, у которого не нашлось ни типа, ни номера,
+# даты и итога, ни строк. Обычно это второй лист накладной, сфотографированный отдельно.
+def _headerless(alias: str) -> str:
+    return f"""(
+        {alias}.status = 'needs_review' AND {alias}.file_format IS NOT NULL
+        AND ({alias}.type = 'unknown' OR (
+            {alias}.doc_number IS NULL AND {alias}.doc_date IS NULL AND {alias}.total IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM document_lines l WHERE l.document_id = {alias}.id))))"""
+
+
+# Сколько может пройти между загрузкой документа и его следующего листа.
+CONTINUATION_WINDOW = timedelta(minutes=10)
+
+
+def _continuation_targets(
+    cur: psycopg.Cursor[dict[str, Any]], document_ids: list[int]
+) -> dict[int, tuple[int, str]]:
+    """Для листов без шапки: документ, продолжением которого лист похож, и его статус. Это
+    ближайший предыдущий документ того же пользователя из того же источника, загруженный
+    незадолго до листа, который сам не лист без шапки (так третий лист указывает на первый,
+    а не на второй)."""
+    cur.execute(
+        f"""
+        SELECT s.id, t.id AS target_id, t.status AS target_status
+        FROM documents s
+        CROSS JOIN LATERAL (
+            SELECT p.id, p.status
+            FROM documents p
+            WHERE p.user_id = s.user_id AND p.id < s.id AND p.source = s.source
+                AND p.created_at >= s.created_at - %s
+                AND NOT {_headerless("p")}
+            ORDER BY p.id DESC
+            LIMIT 1
+        ) t
+        WHERE s.id = ANY(%s) AND {_headerless("s")}
+        """,
+        (CONTINUATION_WINDOW, document_ids),
+    )
+    return {
+        row["id"]: (row["target_id"], row["target_status"]) for row in cur.fetchall()
+    }
+
+
+def _fetch_continuations(
+    cur: psycopg.Cursor[dict[str, Any]], document_ids: list[int]
+) -> dict[int, int]:
+    """Подсказка «похоже на продолжение»: только если документ можно дополнить, то есть он
+    «требует проверки» или «ошибка обработки», а не подтверждён и не распознаётся."""
+    return {
+        sheet_id: target_id
+        for sheet_id, (target_id, status) in _continuation_targets(
+            cur, document_ids
+        ).items()
+        if status in ("needs_review", "failed")
+    }
+
+
+@dataclass(frozen=True)
+class SheetTarget:
+    """Документ, продолжением которого похож лист, для сводки в Telegram."""
+
+    target_id: int
+    status: str
+    # У документа есть неотправленная сводка: лист сообщается после неё.
+    summary_pending: bool
+    # Сообщение со сводкой документа в чате: вопрос о листе приходит ответом на него.
+    summary_message_id: int | None = None
+
+
+def fetch_sheet_target(
+    conn: psycopg.Connection, document_id: int
+) -> SheetTarget | None:
+    """Если документ это лист без шапки: его документ при любом статусе. Иначе None."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        found = _continuation_targets(cur, [document_id]).get(document_id)
+        if found is None:
+            return None
+        target_id, status = found
+        cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM notifications_outbox
+                WHERE document_id = %(id)s AND kind <> 'reply' AND status = 'pending'
+            ) AS pending,
+            (
+                SELECT sent_message_id FROM notifications_outbox
+                WHERE document_id = %(id)s AND kind <> 'reply' AND status = 'sent'
+                ORDER BY finished_at DESC, id DESC
+                LIMIT 1
+            ) AS message_id
+            """,
+            {"id": target_id},
+        )
+        row = cur.fetchone()
+    if row is None:
+        return SheetTarget(target_id, status, False)
+    return SheetTarget(target_id, status, bool(row["pending"]), row["message_id"])
+
+
+# --- листы документа: файлы присоединённых документов, следующие страницы ---
+
+
+@dataclass(frozen=True)
+class DocumentSheet:
+    from_document_id: int
+    object_key: str
+    sha256: str
+    file_name: str | None
+    file_format: str
+    page_count: int | None
+
+
+def fetch_document_sheets(
+    conn: psycopg.Connection, document_id: int
+) -> list[DocumentSheet]:
+    """Листы документа в порядке загрузки (по номеру присоединённого документа)."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT from_document_id, object_key, sha256, file_name, file_format, page_count
+            FROM document_sheets WHERE document_id = %s ORDER BY from_document_id
+            """,
+            (document_id,),
+        )
+        return [DocumentSheet(**row) for row in cur.fetchall()]
+
+
+def fetch_source_file(conn: psycopg.Connection, document_id: int) -> DocumentSheet:
+    """Исходный файл документа как будущий лист другого документа. Вызывается под
+    lock_document, у документа есть файл."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT id AS from_document_id, '' AS object_key, sha256, file_name, file_format,
+                   page_count
+            FROM documents WHERE id = %s
+            """,
+            (document_id,),
+        )
+        row = cur.fetchone()
+    if row is None or row["sha256"] is None or row["file_format"] is None:
+        raise RuntimeError("у документа нет исходного файла")
+    return DocumentSheet(**row)
+
+
+def save_document_sheets(
+    conn: psycopg.Connection,
+    document_id: int,
+    user_id: int,
+    sheets: Sequence[DocumentSheet],
+) -> None:
+    """Записывает листы документа и обнуляет число страниц: worker посчитает их заново."""
+    with conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO document_sheets (
+                document_id, user_id, from_document_id, object_key, sha256, file_name,
+                file_format, page_count
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    document_id,
+                    user_id,
+                    sheet.from_document_id,
+                    sheet.object_key,
+                    sheet.sha256,
+                    sheet.file_name,
+                    sheet.file_format,
+                    sheet.page_count,
+                )
+                for sheet in sheets
+            ],
+        )
+        cur.execute(
+            "UPDATE documents SET page_count = NULL WHERE id = %s", (document_id,)
+        )
 
 
 # Документ a это копия документа b (PRD §6.9, DUPLICATE, с отклонением из TASKS.md 2.3):
@@ -546,6 +731,8 @@ class RegistryFilter:
     q: str | None = None
     has_warnings: bool | None = None
     ids: Sequence[int] | None = None
+    # Только документы с номером больше этого: плашка «Новых документов» в реестре.
+    newer_than: int | None = None
 
 
 _BIN = re.compile(r"\d{12}")
@@ -614,6 +801,9 @@ def _registry_where(
     if filters.ids is not None:
         clauses.append("d.id = ANY(%s)")
         params.append(list(filters.ids))
+    if filters.newer_than is not None:
+        clauses.append("d.id > %s")
+        params.append(filters.newer_than)
 
     return " AND ".join(clauses), params
 
@@ -1382,21 +1572,96 @@ def restart_recognition(conn: psycopg.Connection, document_id: int) -> Restart:
     return Restart(run_number, len(kept_fields), kept_lines is not None)
 
 
+# Документ «на проверке», распознанный в резервном режиме (резервный OCR или резервный разбор):
+# его можно отправить на повторное распознавание одним действием. Одно условие для списка
+# документов и для счётчика в сводке, чтобы они не разошлись.
+_DEGRADED = (
+    "source <> 'manual' AND file_format IS NOT NULL AND status = 'needs_review' "
+    "AND (ocr_engine IN ('tesseract', 'mixed') OR parse_mode = 'rules')"
+)
+
+
 def fetch_degraded_document_ids(conn: psycopg.Connection, user_id: int) -> list[int]:
-    """Документы пользователя «на проверке», распознанные в резервном режиме (резервный OCR
-    или резервный разбор): их можно отправить на повторное распознавание одним действием."""
+    """Документы пользователя «на проверке», распознанные в резервном режиме."""
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id FROM documents
-            WHERE user_id = %s AND source <> 'manual' AND file_format IS NOT NULL
-              AND status = 'needs_review'
-              AND (ocr_engine IN ('tesseract', 'mixed') OR parse_mode = 'rules')
-            ORDER BY id
-            """,
+            f"SELECT id FROM documents WHERE user_id = %s AND {_DEGRADED} ORDER BY id",
             (user_id,),
         )
         return [row[0] for row in cur.fetchall()]
+
+
+def count_documents_in_progress(
+    conn: psycopg.Connection, user_id: int, excluding: int | None = None
+) -> int:
+    """Сколько документов пользователя ждут распознавания или распознаются. excluding это
+    документ, которого считать не нужно."""
+    row = conn.execute(
+        "SELECT count(*) FROM documents WHERE user_id = %s "
+        "AND status IN ('uploaded', 'processing') AND id IS DISTINCT FROM %s",
+        (user_id, excluding),
+    ).fetchone()
+    return row[0] if row else 0
+
+
+def fetch_summary(
+    conn: psycopg.Connection,
+    user_id: int,
+    month_start: datetime,
+    month_end: datetime,
+) -> SummaryOut:
+    """Сводка реестра одним проходом по документам пользователя. Месяц это
+    [month_start, month_end) по времени подтверждения."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            f"""
+            SELECT
+                count(*) AS total,
+                COALESCE(max(id), 0) AS latest_id,
+                count(*) FILTER (WHERE status = 'uploaded') AS uploaded,
+                count(*) FILTER (WHERE status = 'processing') AS processing,
+                count(*) FILTER (WHERE status = 'needs_review') AS needs_review,
+                count(*) FILTER (WHERE status = 'verified') AS verified,
+                count(*) FILTER (WHERE status = 'failed') AS failed,
+                count(*) FILTER (
+                    WHERE status = 'needs_review' AND warnings_count > 0
+                ) AS needs_review_with_warnings,
+                count(*) FILTER (
+                    WHERE status = 'verified' AND confirmed_at >= %s AND confirmed_at < %s
+                ) AS verified_month_count,
+                COALESCE(sum(total) FILTER (
+                    WHERE status = 'verified' AND confirmed_at >= %s AND confirmed_at < %s
+                ), 0) AS verified_month_total,
+                count(*) FILTER (WHERE {_DEGRADED}) AS degraded_count
+            FROM documents
+            WHERE user_id = %s
+            """,
+            (month_start, month_end, month_start, month_end, user_id),
+        )
+        row = cur.fetchone()
+
+    if row is None:
+        raise RuntimeError("count не вернул строку")
+
+    return SummaryOut(
+        total=row["total"],
+        latest_id=row["latest_id"],
+        by_status={
+            status: row[status]
+            for status in (
+                "uploaded",
+                "processing",
+                "needs_review",
+                "verified",
+                "failed",
+            )
+        },
+        needs_review_with_warnings=row["needs_review_with_warnings"],
+        verified_month=month_start.strftime("%Y-%m"),
+        verified_month_count=row["verified_month_count"],
+        verified_month_total=row["verified_month_total"],
+        degraded_count=row["degraded_count"],
+    )
 
 
 def reopen_failed(conn: psycopg.Connection, document_id: int) -> None:
@@ -1419,6 +1684,19 @@ def try_task_lock(conn: psycopg.Connection, key: int) -> bool:
     выполняет другой экземпляр worker: тогда её пропускают."""
     row = conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,)).fetchone()
     return row is not None and bool(row[0])
+
+
+# Первое число ключа advisory-блокировки завершения распознавания; второе это пользователь.
+# Ключи из двух чисел не пересекаются с ключами задач обслуживания (одно число 730_00x).
+_FINISH_LOCK = 730_100
+
+
+def lock_user_recognition_results(conn: psycopg.Connection, user_id: int) -> None:
+    """Результаты распознавания документов одного пользователя записываются по очереди, до
+    конца транзакции. Иначе два документа, законченные одновременно, не видят друг друга, и
+    дубликат остаётся без замечания. Брать первым действием транзакции: позже она уже держит
+    строку документа, и можно повиснуть на блокировке строки другого обработчика."""
+    conn.execute("SELECT pg_advisory_xact_lock(%s, %s)", (_FINISH_LOCK, user_id))
 
 
 def reset_stale_processing(conn: psycopg.Connection, silent_minutes: int) -> list[int]:
@@ -1665,3 +1943,434 @@ def fetch_document_stats(
         rows = cur.fetchall()
 
     return aggregate_expenses(rows)
+
+
+# Telegram: привязка, коды и отмена уведомлений (этап 6)
+
+
+@dataclass(frozen=True)
+class TelegramLink:
+    user_id: int
+    telegram_user_id: int
+    chat_id: int
+    username: str | None
+    linked_at: datetime
+
+
+_LINK_COLUMNS = "user_id, telegram_user_id, chat_id, username, linked_at"
+
+
+def _link_of(row: tuple | None) -> TelegramLink | None:
+    return None if row is None else TelegramLink(*row)
+
+
+def save_link_code(
+    conn: psycopg.Connection, user_id: int, code_hash: str, lifetime_minutes: int
+) -> datetime:
+    """Новый код привязки пользователя заменяет прежний. Возвращает срок действия."""
+    row = conn.execute(
+        """
+        INSERT INTO telegram_link_codes (code_hash, user_id, expires_at)
+        VALUES (%s, %s, now() + make_interval(mins => %s))
+        ON CONFLICT (user_id) DO UPDATE
+        SET code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at
+        RETURNING expires_at
+        """,
+        (code_hash, user_id, lifetime_minutes),
+    ).fetchone()
+    if row is None:
+        raise RuntimeError("код привязки не сохранён")
+    return row[0]
+
+
+def fetch_telegram_link(conn: psycopg.Connection, user_id: int) -> TelegramLink | None:
+    row = conn.execute(
+        f"SELECT {_LINK_COLUMNS} FROM telegram_links WHERE user_id = %s", (user_id,)
+    ).fetchone()
+    return _link_of(row)
+
+
+def delete_telegram_link(conn: psycopg.Connection, user_id: int) -> TelegramLink | None:
+    row = conn.execute(
+        f"DELETE FROM telegram_links WHERE user_id = %s RETURNING {_LINK_COLUMNS}",
+        (user_id,),
+    ).fetchone()
+    return _link_of(row)
+
+
+def cancel_chat_notifications(
+    conn: psycopg.Connection, user_id: int, chat_id: int
+) -> int:
+    """Отменяет неотправленные уведомления пользователя и ответы в его чат."""
+    cur = conn.execute(
+        """
+        UPDATE notifications_outbox SET status = 'cancelled', finished_at = now()
+        WHERE status = 'pending' AND (user_id = %s OR chat_id = %s)
+        """,
+        (user_id, chat_id),
+    )
+    return cur.rowcount
+
+
+def fetch_telegram_link_by_telegram_id(
+    conn: psycopg.Connection, telegram_user_id: int
+) -> TelegramLink | None:
+    row = conn.execute(
+        f"SELECT {_LINK_COLUMNS} FROM telegram_links WHERE telegram_user_id = %s",
+        (telegram_user_id,),
+    ).fetchone()
+    return _link_of(row)
+
+
+def fetch_link_code_owner(conn: psycopg.Connection, code_hash: str) -> int | None:
+    """Чей действующий код. None, если кода нет или он просрочен."""
+    row = conn.execute(
+        "SELECT user_id FROM telegram_link_codes "
+        "WHERE code_hash = %s AND expires_at > now()",
+        (code_hash,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def pop_link_code(conn: psycopg.Connection, code_hash: str) -> int | None:
+    """Гасит действующий код: он срабатывает один раз. None, если его уже нет."""
+    row = conn.execute(
+        "DELETE FROM telegram_link_codes "
+        "WHERE code_hash = %s AND expires_at > now() RETURNING user_id",
+        (code_hash,),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def save_telegram_link(
+    conn: psycopg.Connection,
+    *,
+    user_id: int,
+    telegram_user_id: int,
+    chat_id: int,
+    username: str | None,
+) -> None:
+    """Привязывает Telegram к аккаунту, заменяя прежнюю привязку аккаунта. Telegram,
+    занятый другим аккаунтом, нарушает уникальный индекс."""
+    conn.execute(
+        """
+        INSERT INTO telegram_links (user_id, telegram_user_id, chat_id, username)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (user_id) DO UPDATE
+        SET telegram_user_id = EXCLUDED.telegram_user_id,
+            chat_id = EXCLUDED.chat_id,
+            username = EXCLUDED.username,
+            linked_at = now()
+        """,
+        (user_id, telegram_user_id, chat_id, username),
+    )
+
+
+# Telegram: обновления бота и смещение long polling
+
+
+def is_update_processed(conn: psycopg.Connection, update_id: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM telegram_updates WHERE update_id = %s", (update_id,)
+    ).fetchone()
+    return row is not None
+
+
+def save_telegram_update(
+    conn: psycopg.Connection,
+    update_id: int,
+    chat_id: int,
+    media_group_id: str | None = None,
+) -> bool:
+    """Отмечает обновление обработанным. False, если оно уже отмечено: тогда вызывающий
+    код ничего не делает."""
+    cur = conn.execute(
+        """
+        INSERT INTO telegram_updates (update_id, chat_id, media_group_id)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (update_id) DO NOTHING
+        """,
+        (update_id, chat_id, media_group_id),
+    )
+    return cur.rowcount == 1
+
+
+def fetch_bot_offset(conn: psycopg.Connection) -> int | None:
+    """Последний update_id, после которого все обновления обработаны."""
+    row = conn.execute(
+        "SELECT last_update_id FROM telegram_state WHERE id = 1"
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def save_bot_offset(conn: psycopg.Connection, last_update_id: int) -> None:
+    conn.execute(
+        """
+        INSERT INTO telegram_state (id, last_update_id) VALUES (1, %s)
+        ON CONFLICT (id) DO UPDATE
+        SET last_update_id = greatest(telegram_state.last_update_id,
+                                      EXCLUDED.last_update_id)
+        """,
+        (last_update_id,),
+    )
+
+
+# Outbox: исходящие сообщения Telegram
+
+
+@dataclass(frozen=True)
+class Notification:
+    id: int
+    user_id: int | None
+    document_id: int | None
+    kind: str
+    chat_id: int | None
+    reply_to_message_id: int | None
+    text: str | None
+    button_url: str | None
+    status: str
+    attempts: int
+    age_seconds: float
+
+
+_NOTIFICATION_NAMES = (
+    "id",
+    "user_id",
+    "document_id",
+    "kind",
+    "chat_id",
+    "reply_to_message_id",
+    "text",
+    "button_url",
+    "status",
+    "attempts",
+)
+# Возраст в секундах по часам базы: последнее поле Notification.
+_AGE = "extract(epoch FROM now() - {prefix}created_at)::float"
+_NOTIFICATION_COLUMNS = f"{', '.join(_NOTIFICATION_NAMES)}, {_AGE.format(prefix='')}"
+
+
+def save_reply(
+    conn: psycopg.Connection,
+    *,
+    event_key: str,
+    user_id: int | None,
+    chat_id: int,
+    reply_to: int | None,
+    text: str,
+    link: str | None,
+    lease_seconds: int,
+) -> int | None:
+    """Ответ бота в outbox. Пока идёт аренда, отправитель worker его не берёт: бот
+    отправляет ответ сам. None, если такой ответ уже записан."""
+    row = conn.execute(
+        """
+        INSERT INTO notifications_outbox (
+            user_id, event_key, kind, chat_id, reply_to_message_id, text,
+            button_url, next_attempt_at
+        )
+        VALUES (%s, %s, 'reply', %s, %s, %s, %s, now() + make_interval(secs => %s))
+        ON CONFLICT (document_id, event_key) DO NOTHING
+        RETURNING id
+        """,
+        (user_id, event_key, chat_id, reply_to, text, link, lease_seconds),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def fetch_notification(
+    conn: psycopg.Connection, notification_id: int
+) -> Notification | None:
+    row = conn.execute(
+        f"SELECT {_NOTIFICATION_COLUMNS} FROM notifications_outbox WHERE id = %s",
+        (notification_id,),
+    ).fetchone()
+    return None if row is None else Notification(*row)
+
+
+def mark_notification_sent(
+    conn: psycopg.Connection, notification_id: int, message_id: int | None = None
+) -> None:
+    """Сообщение ушло. Записывается и тогда, когда его тем временем отменили: в чат оно
+    уже доставлено. message_id это номер сообщения в чате: на сводку документа отвечает
+    вопрос о его втором листе."""
+    conn.execute(
+        """
+        UPDATE notifications_outbox
+        SET status = 'sent', attempts = attempts + 1, finished_at = now(),
+            last_error = NULL, sent_message_id = %s
+        WHERE id = %s
+        """,
+        (message_id, notification_id),
+    )
+
+
+def close_notification(
+    conn: psycopg.Connection,
+    notification_id: int,
+    status: str,
+    error: str | None = None,
+    *,
+    count_attempt: bool = False,
+) -> bool:
+    """Закрывает ожидающее уведомление: недоставляемо, просрочено или отменено."""
+    cur = conn.execute(
+        """
+        UPDATE notifications_outbox
+        SET status = %s, last_error = %s, finished_at = now(),
+            attempts = attempts + %s
+        WHERE id = %s AND status = 'pending'
+        """,
+        (status, error, int(count_attempt), notification_id),
+    )
+    return cur.rowcount == 1
+
+
+def delay_notification(
+    conn: psycopg.Connection,
+    notification_id: int,
+    delay_seconds: float,
+    error: str | None = None,
+    *,
+    count_attempt: bool,
+) -> None:
+    """Переносит следующую попытку. Отменённое тем временем не оживляет."""
+    conn.execute(
+        """
+        UPDATE notifications_outbox
+        SET next_attempt_at = now() + make_interval(secs => %s),
+            attempts = attempts + %s,
+            last_error = %s
+        WHERE id = %s AND status = 'pending'
+        """,
+        (delay_seconds, int(count_attempt), error, notification_id),
+    )
+
+
+def save_update_result(
+    conn: psycopg.Connection, update_id: int, result: dict[str, Any]
+) -> None:
+    """Итог приёма файла из альбома: по нему собирается общий ответ, даже после
+    перезапуска бота."""
+    conn.execute(
+        "UPDATE telegram_updates SET result = %s WHERE update_id = %s",
+        (Jsonb(result), update_id),
+    )
+
+
+def fetch_album_results(
+    conn: psycopg.Connection, chat_id: int, media_group_id: str
+) -> list[tuple[int, dict[str, Any]]]:
+    """Итоги файлов альбома, о которых ещё не ответили, по порядку сообщений."""
+    rows = conn.execute(
+        """
+        SELECT update_id, result FROM telegram_updates
+        WHERE chat_id = %s AND media_group_id = %s AND result IS NOT NULL
+          AND NOT coalesce((result ->> 'replied')::boolean, false)
+        ORDER BY update_id
+        """,
+        (chat_id, media_group_id),
+    ).fetchall()
+    return [(row[0], row[1]) for row in rows]
+
+
+def mark_album_replied(conn: psycopg.Connection, update_ids: list[int]) -> None:
+    conn.execute(
+        """
+        UPDATE telegram_updates SET result = result || '{"replied": true}'
+        WHERE update_id = ANY(%s)
+        """,
+        (update_ids,),
+    )
+
+
+def save_result_notification(
+    conn: psycopg.Connection, document_id: int, kind: str
+) -> None:
+    """Сводка о результате распознавания в той же транзакции, что и смена статуса
+    (PRD §7.2). После первого распознавания (после «Распознать заново» и смены типа в вебе
+    сводки нет) и после распознавания, которое запустил сам бот (лист присоединён кнопкой в
+    Telegram: запись «распознан заново» с via = telegram для этого прогона). Только для
+    документа из Telegram, пока у владельца есть привязка. Ключ первой сводки result,
+    следующих result:<прогон>. Чат не записывается: он берётся из привязки в момент
+    отправки."""
+    conn.execute(
+        """
+        INSERT INTO notifications_outbox (user_id, document_id, event_key, kind)
+        SELECT d.user_id, d.id,
+               CASE WHEN d.run_number = 1 THEN 'result'
+                    ELSE 'result:' || d.run_number END,
+               %s
+        FROM documents d
+        JOIN telegram_links l ON l.user_id = d.user_id
+        WHERE d.id = %s AND d.source = 'telegram'
+          AND (
+              (d.run_number = 1 AND NOT EXISTS (
+                  SELECT 1 FROM document_audit a
+                  WHERE a.document_id = d.id AND a.action = 'type_changed'
+              ))
+              OR EXISTS (
+                  SELECT 1 FROM document_audit a
+                  WHERE a.document_id = d.id AND a.action = 'reprocessed'
+                    AND a.details ->> 'via' = 'telegram'
+                    AND (a.details ->> 'run_number')::int = d.run_number
+              )
+          )
+        ON CONFLICT (document_id, event_key) DO NOTHING
+        """,
+        (kind, document_id),
+    )
+
+
+def cancel_document_notifications(conn: psycopg.Connection, document_id: int) -> None:
+    """Неотправленные уведомления удалённого документа отменяются."""
+    conn.execute(
+        """
+        UPDATE notifications_outbox SET status = 'cancelled', finished_at = now()
+        WHERE document_id = %s AND status = 'pending'
+        """,
+        (document_id,),
+    )
+
+
+def claim_due_notifications(
+    conn: psycopg.Connection, limit: int, lease_seconds: int
+) -> list[Notification]:
+    """Берёт уведомления, время которых пришло: сдвигает следующую попытку на срок аренды,
+    и пока он идёт, другой отправитель их не видит. Захваченные другой транзакцией строки
+    пропускаются (SKIP LOCKED)."""
+    # CTE с MATERIALIZED выбирает строки один раз: подзапрос в WHERE с LIMIT и SKIP
+    # LOCKED планировщик может выполнить повторно и захватить больше строк.
+    columns = ", ".join(f"n.{name}" for name in _NOTIFICATION_NAMES)
+    rows = conn.execute(
+        f"""
+        WITH due AS MATERIALIZED (
+            SELECT id FROM notifications_outbox
+            WHERE status = 'pending' AND next_attempt_at <= now()
+            ORDER BY next_attempt_at, id
+            LIMIT %s
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE notifications_outbox AS n
+        SET next_attempt_at = now() + make_interval(secs => %s)
+        FROM due
+        WHERE n.id = due.id
+        RETURNING {columns}, {_AGE.format(prefix="n.")}
+        """,
+        (limit, lease_seconds),
+    ).fetchall()
+    return sorted((Notification(*row) for row in rows), key=lambda item: item.id)
+
+
+def delete_expired_telegram_codes(conn: psycopg.Connection) -> int:
+    return conn.execute(
+        "DELETE FROM telegram_link_codes WHERE expires_at < now()"
+    ).rowcount
+
+
+def delete_old_updates(conn: psycopg.Connection, days: int) -> int:
+    return conn.execute(
+        "DELETE FROM telegram_updates "
+        "WHERE processed_at < now() - make_interval(days => %s)",
+        (days,),
+    ).rowcount

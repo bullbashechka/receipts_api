@@ -46,6 +46,28 @@ services:
       S3_ACCESS_KEY: ${MINIO_ROOT_USER:?Задайте MINIO_ROOT_USER в .env}
       S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Задайте MINIO_ROOT_PASSWORD в .env}
 
+  # Telegram-бот (long polling). Ровно один экземпляр: Telegram отдаёт обновления бота только
+  # одному получателю. Портов наружу нет; без TELEGRAM_BOT_TOKEN бот просто ждёт.
+  bot:
+    build: .
+    command: ["python", "bot.py"]
+    # Дольше ожидания getUpdates (30 секунд), чтобы остановка не рубила запрос.
+    stop_grace_period: 40s
+    depends_on:
+      db:
+        condition: service_healthy
+      cache_redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?Задайте POSTGRES_PASSWORD в .env}@db:5432/receipts
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Задайте REDIS_PASSWORD в .env}@cache_redis:6379/0
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_ACCESS_KEY: ${MINIO_ROOT_USER:?Задайте MINIO_ROOT_USER в .env}
+      S3_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Задайте MINIO_ROOT_PASSWORD в .env}
+
   db:
     image: postgres:16
     environment:
@@ -101,9 +123,11 @@ services:
 
   # Хранилище исходных файлов и страниц. Публичного доступа и подписанных ссылок нет: браузер
   # получает файлы только через API (PRD §6.3). Порт 9001 это веб-консоль администратора.
-  # Версия закреплена: образ MinIO без тега меняется без предупреждения.
+  # Версия закреплена: образ MinIO без тега меняется без предупреждения. Официальные образы MinIO
+  # больше не публикуются (quay.io отвечает 401, на Docker Hub их нет), поэтому взята
+  # общественная сборка pgsty/minio: тот же сервер MinIO с теми же командами и переменными.
   minio:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Задайте MINIO_ROOT_USER в .env}
@@ -121,7 +145,7 @@ services:
   # MinIO для тестов: одноразовый, в памяти, на порту 9002. Ключи фиксированные (порт
   # открыт только локально) и совпадают с pytest.ini.
   test_minio:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
     command: server /data
     environment:
       MINIO_ROOT_USER: test-access

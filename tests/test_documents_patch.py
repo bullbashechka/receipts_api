@@ -572,3 +572,20 @@ def test_patch_of_a_document_without_a_type_asks_to_choose_one(
 
     assert response.status_code == 422
     assert "тип" in response.text
+
+
+def test_document_tells_whether_the_lines_were_edited_by_a_person(
+    client: TestClient, receipt
+):
+    # Интерфейс по этому признаку пишет в предупреждении «Распознать заново», сохранятся ли строки.
+    assert receipt["lines_edited"] is False
+
+    only_header = patch(client, receipt, fields={"total": 700}).json()
+    assert only_header["lines_edited"] is False
+
+    first_line = receipt["lines"][0]
+    edited = patch(
+        client, only_header, lines=[{"id": first_line["id"], "name": "иначе"}]
+    ).json()
+    assert edited["lines_edited"] is True
+    assert client.get(f"/documents/{receipt['id']}").json()["lines_edited"] is True

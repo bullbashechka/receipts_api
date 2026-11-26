@@ -331,6 +331,7 @@ def test_only_documents_from_a_fallback_mode_are_sent_again(
     assert response.status_code == 200, response.text
     assert response.json() == {
         "count": 2,
+        "total": 2,
         "document_ids": [ocr_fallback["id"], parse_fallback["id"]],
     }
     assert doc(client, good["id"])["run_number"] == 1
@@ -398,7 +399,7 @@ def test_with_nothing_to_redo_the_answer_is_empty(client: TestClient):
     response = client.post("/documents/reprocess-degraded")
 
     assert response.status_code == 200
-    assert response.json() == {"count": 0, "document_ids": []}
+    assert response.json() == {"count": 0, "total": 0, "document_ids": []}
 
 
 def test_a_manual_document_is_not_a_candidate(client: TestClient, make_document, sql):

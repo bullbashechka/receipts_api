@@ -199,3 +199,17 @@ def test_registry_shows_only_own_documents(client, add, create_user_and_return_a
     response = client.get("/documents").json()
 
     assert (response["items"], response["total_count"]) == ([], 0)
+
+
+def test_newer_than_lists_only_later_documents_and_combines_with_filters(client, add):
+    first = add(status="needs_review")
+    second = add(status="needs_review")
+    third = add(status="verified")
+
+    assert sorted(ids_of(client, newer_than=first["id"])) == sorted(
+        [second["id"], third["id"]]
+    )
+    assert ids_of(client, newer_than=first["id"], status="needs_review") == [
+        second["id"]
+    ]
+    assert ids_of(client, newer_than=third["id"]) == []

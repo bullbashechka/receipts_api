@@ -1,0 +1,62 @@
+/* Токены дизайн-системы «Чеки и накладные» (ссылка на неё в TASKS.md, задача 5.1).
+   Менять значения здесь и в дизайн-системе вместе. */
+:root {
+  /* Цвет */
+  --canvas: #f4f4f2;
+  --surface: #ffffff;
+  --tray: #ededeb;
+  --hover: #f7f7f5;
+  --select-bg: #efefec;
+  --line: #e5e5e2;
+  --line-strong: #8d8d86;
+  --ink: #0c0c0b;
+  --ink-hover: #2c2c2a;
+  --ink-2: #3b3b38;
+  --muted: #5f5f59;
+  --subtle: #85857e;
+  --on-ink: #ffffff;
+  --on-ink-muted: #a6a6a0;
+  --viewer: #1b1b1a;
+  --doubt-bg: #fff3c4;
+  --doubt-line: #a87c00;
+  --doubt-ink: #6b4b00;
+  --fail-bg: #fdecea;
+  --fail-line: #cf3a2b;
+  --fail-ink: #9f2318;
+  --ok-bg: #e5f3e8;
+  --ok-ink: #1b6533;
+  --info-bg: #e7eefc;
+  --info-ink: #1d4ea3;
+  --focus: var(--ink);
+
+  /* Отступы */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  /* Скругления */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+
+  /* Тени */
+  --shadow-pop: 0 12px 32px rgba(12, 12, 11, 0.12), 0 1px 2px rgba(12, 12, 11, 0.08);
+
+  /* Размеры */
+  --sidebar-w: 232px;
+  --rail-w: 60px;
+  --topbar-h: 56px;
+  --control-h: 36px;
+  --row-h: 44px;
+
+  /* Шрифты */
+  --font-sans: "Onest", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}

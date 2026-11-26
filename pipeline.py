@@ -40,6 +40,7 @@ from db import (
     PageState,
     RecognizedDocument,
     fetch_categories,
+    fetch_document_sheets,
     fetch_page_states,
     fetch_stage_results,
     fetch_vat_rates,
@@ -181,10 +182,12 @@ class Recognized:
 def _prepare_pages(
     doc: ClaimedDocument, pool: ConnectionPool, storage: Storage
 ) -> list[PageState]:
-    """Страницы в хранилище: как загружены и обработанные. Если они уже готовы (повторная
-    обработка после сбоя), файл заново не разбирается."""
+    """Страницы в хранилище: как загружены и обработанные. Сначала страницы исходного файла,
+    затем присоединённых листов по порядку. Если они уже готовы (повторная обработка после
+    сбоя), файлы заново не разбираются."""
     with pool.connection() as conn:
         states = fetch_page_states(conn, doc.id)
+        sheets = fetch_document_sheets(conn, doc.id)
 
     if (
         doc.page_count
@@ -196,9 +199,15 @@ def _prepare_pages(
     if doc.file_format is None:
         raise CorruptFileError("Файл повреждён")
 
-    content = storage.get(original_key(doc.user_id, doc.id, doc.file_format))
+    files = [(original_key(doc.user_id, doc.id, doc.file_format), doc.file_format)]
+    files += [(sheet.object_key, sheet.file_format) for sheet in sheets]
+    rendered = (
+        data
+        for key, file_format in files
+        for data in render_pages(storage.get(key), file_format)
+    )
 
-    for number, data in enumerate(render_pages(content, doc.file_format), start=1):
+    for number, data in enumerate(rendered, start=1):
         original = page_key(doc.user_id, doc.id, number, original=True)
         storage.put(original, data, "image/png")
 

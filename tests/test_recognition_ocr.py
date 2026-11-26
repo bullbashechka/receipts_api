@@ -216,6 +216,11 @@ def test_a_blank_page_read_by_tesseract_is_a_processing_error(
 # --- повторы, автомат защиты, бюджет времени (настоящий клиент luna6) ---
 
 
+@pytest.mark.scenario(
+    "luna6 дважды отвечает 503, затем успешно",
+    "Страница распознана luna6 за одну обработку",
+    prd="7.3",
+)
 def test_two_503_and_a_third_success_are_one_luna6_recognition(
     client: TestClient, sql, monkeypatch
 ):
@@ -389,7 +394,41 @@ def test_ocr_text_is_served_per_page_without_handwriting_marks(
                 "text": "Номер документа 45\nИтого 100",
             }
         ],
+        "matches": [],
     }
+
+
+def test_ocr_text_tells_where_the_current_values_are_found(
+    client: TestClient, make_document, sql
+):
+    document = make_document(
+        "receipt",
+        {"total": "1280", "seller_name": "ТОО Ромашка"},
+        [{"name": "Молоко", "amount": "1280"}],
+    )
+    text = "ТОО Ромашка\nМолоко  1 280,00\nИТОГО 1 280,00"
+    sql(
+        "INSERT INTO document_pages (document_id, page_number, ocr_text, ocr_engine) "
+        "VALUES (%s, 1, %s, 'luna6')",
+        (document["id"], text),
+    )
+
+    matches = client.get(f"/documents/{document['id']}/ocr-text").json()["matches"]
+
+    def found(scope, code):
+        return [
+            text[m["start"] : m["end"]]
+            for m in matches
+            if m["scope"] == scope and m["code"] == code and m["page_number"] == 1
+        ]
+
+    # Все вхождения суммы: из шапки и из строки подсвечиваются обе.
+    assert found("header", "total") == ["1 280,00", "1 280,00"]
+    assert found("header", "seller_name") == ["ТОО Ромашка"]
+    assert found("line", "name") == ["Молоко"]
+    line_id = document["lines"][0]["id"]
+    assert {m["line_id"] for m in matches if m["scope"] == "line"} == {line_id}
+    assert all(m["line_id"] is None for m in matches if m["scope"] == "header")
 
 
 def test_ocr_text_of_someone_elses_document_is_not_found(

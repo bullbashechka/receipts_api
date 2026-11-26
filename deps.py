@@ -1,9 +1,11 @@
-"""Общие объекты приложения: пул соединений с БД, хранилище файлов, очередь, клиенты luna6 и
-LLM, хэшер паролей и зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
+"""Общие объекты приложения: пул соединений с БД, хранилище файлов, очередь, клиенты luna6,
+LLM и Telegram, хэшер паролей и зависимость авторизации. Роутеры берут всё отсюда, чтобы не импортировать друг друга."""
 
 import secrets
+import time
 from typing import Annotated
 
+import psycopg
 import redis
 from argon2 import PasswordHasher
 from fastapi import Depends, HTTPException
@@ -29,6 +31,8 @@ from config import (
     S3_BUCKET,
     S3_ENDPOINT_URL,
     S3_SECRET_KEY,
+    TELEGRAM_API_URL,
+    TELEGRAM_BOT_TOKEN,
 )
 from jobs import JobQueue
 from llm import LLMClient
@@ -37,6 +41,7 @@ from luna6 import Luna6Client
 from resilience import CircuitBreaker
 from security import TokenInfoError, decode_token
 from storage import Storage
+from telegram import TelegramClient
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -48,7 +53,18 @@ hasher = PasswordHasher()
 # поэтому параметры (память, число проходов) совпадают с настоящими хэшами.
 DUMMY_PASSWORD_HASH = hasher.hash(secrets.token_urlsafe(32))
 
-pool = ConnectionPool(DATABASE_URL, open=False)
+# Недоступная база не должна подвешивать запросы: соединения ждут 5 секунд, после этого API
+# отвечает 503. Перед выдачей соединение проверяется (после перезапуска базы мёртвые не
+# достаются запросам), а переподключения прекращаются через 10 секунд и начинаются заново по
+# первому запросу: иначе нарастающая пауза задерживала бы восстановление на минуты.
+pool = ConnectionPool(
+    DATABASE_URL,
+    open=False,
+    timeout=5,
+    reconnect_timeout=10,
+    check=ConnectionPool.check_connection,
+    kwargs={"connect_timeout": 5},
+)
 
 # Очередь распознавания. Таймауты короткие: недоступный Redis не должен подвешивать загрузку
 # файла, а постановка в очередь при сбое просто возвращает False (PRD §6.1). Оборванное
@@ -89,12 +105,48 @@ llm_client = LLMClient(
 
 parse_cache = ParseCache(job_queue.client)
 
+# Telegram Bot API: ответы бота и уведомления о документах идут через один автомат защиты
+# (PRD §7.4). Без токена клиент выключен.
+telegram_breaker = CircuitBreaker("telegram", client=job_queue.client)
+
+telegram_client = TelegramClient(
+    token=TELEGRAM_BOT_TOKEN,
+    base_url=TELEGRAM_API_URL,
+    breaker=telegram_breaker,
+)
+
 storage = Storage(
     endpoint_url=S3_ENDPOINT_URL,
     access_key=S3_ACCESS_KEY,
     secret_key=S3_SECRET_KEY,
     bucket=S3_BUCKET,
 )
+
+
+def wait_for_schema(timeout: float = 120.0) -> None:
+    """Миграции выполняет api при запуске: worker и bot ждут, пока появится колонка из
+    последней миграции (notifications_outbox.sent_message_id)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            with pool.connection() as conn:
+                ready = conn.execute(
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_name = 'notifications_outbox' "
+                    "AND column_name = 'sent_message_id'"
+                ).fetchone()
+            if ready is not None:
+                return
+        except psycopg.OperationalError:
+            pass
+        if time.monotonic() > deadline:
+            raise RuntimeError("схема базы не готова: миграции не выполнены")
+        time.sleep(2.0)
+
+
+def telegram_enabled() -> bool:
+    """Настроен ли Telegram-бот (задан токен)."""
+    return telegram_client.enabled
 
 
 def get_current_user_id(

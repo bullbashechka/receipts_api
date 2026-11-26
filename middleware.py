@@ -77,6 +77,48 @@ class BodyLimitMiddleware:
         await self.app(scope, limited_receive, send)
 
 
+# Политика для страниц интерфейса (PRD §8). Своих скриптов и стилей только файлами с этого же
+# адреса: встроенные скрипты и атрибуты style запрещены. Swagger на /docs грузит скрипты с CDN,
+# поэтому политика ставится только на интерфейс.
+UI_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; img-src 'self' blob: data:; object-src 'none'; "
+    "frame-ancestors 'none'"
+)
+
+
+def _is_ui_path(path: str) -> bool:
+    return path == "/" or path == "/ui" or path.startswith("/ui/")
+
+
+class SecurityHeadersMiddleware:
+    """Заголовки безопасности (PRD §8). Всем ответам: nosniff и Referrer-Policy. Страницам
+    интерфейса (/ и /ui/…) ещё Content-Security-Policy и Cache-Control: no-cache: сборщика нет,
+    у файлов нет имён с хэшем, и после обновления браузер держал бы старые модули. Файлы
+    по-прежнему отдаются с ETag, поэтому неизменный файл не передаётся заново (ответ 304)."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        is_ui = _is_ui_path(scope.get("path", ""))
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["Referrer-Policy"] = "no-referrer"
+                if is_ui:
+                    headers["Content-Security-Policy"] = UI_CONTENT_SECURITY_POLICY
+                    headers["Cache-Control"] = "no-cache"
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
 class RequestContextMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app

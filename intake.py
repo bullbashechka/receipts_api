@@ -25,6 +25,7 @@ from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 
+import limits
 from db import save_audit
 from deps import job_queue, storage
 from storage import StorageUnavailableError, original_key
@@ -71,6 +72,7 @@ ERROR_PDF_ENCRYPTED = "PDF защищён паролем"
 ERROR_PIXELS = "Изображение больше 50 мегапикселей"
 ERROR_BROKEN = "Файл повреждён"
 ERROR_STORAGE = "Хранилище временно недоступно"
+ERROR_UPLOAD_LIMIT = "Превышен лимит загрузок"
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -86,6 +88,8 @@ class AcceptResult:
     # что делать с документом в «ошибке обработки».
     document_status: str | None = None
     error: str | None = None
+    # Отказ по лимиту: через сколько секунд тот же файл можно отправить снова.
+    retry_after: int | None = None
 
 
 class _Rejected(Exception):
@@ -178,9 +182,16 @@ def inspect_file(content: bytes) -> _Inspected:
 def _find_duplicate(
     conn: psycopg.Connection, user_id: int, sha256: str
 ) -> tuple[int, str] | None:
+    """Документ с этим файлом: свой исходный или присоединённый лист."""
     row = conn.execute(
-        "SELECT id, status FROM documents WHERE user_id = %s AND sha256 = %s",
-        (user_id, sha256),
+        """
+        SELECT id, status FROM documents WHERE user_id = %s AND sha256 = %s
+        UNION ALL
+        SELECT d.id, d.status FROM document_sheets s JOIN documents d ON d.id = s.document_id
+        WHERE s.user_id = %s AND s.sha256 = %s
+        LIMIT 1
+        """,
+        (user_id, sha256, user_id, sha256),
     ).fetchone()
     return None if row is None else (row[0], row[1])
 
@@ -194,8 +205,12 @@ def _duplicate(filename: str, found: tuple[int, str]) -> AcceptResult:
     )
 
 
-def _rejected(filename: str, error: str) -> AcceptResult:
-    return AcceptResult(filename=filename, result="rejected", error=error)
+def _rejected(
+    filename: str, error: str, retry_after: int | None = None
+) -> AcceptResult:
+    return AcceptResult(
+        filename=filename, result="rejected", error=error, retry_after=retry_after
+    )
 
 
 def accept_file(
@@ -208,7 +223,9 @@ def accept_file(
 ) -> AcceptResult:
     """Принимает один файл. Не поднимает исключений из-за самого файла: отказ это результат
     rejected с причиной. Недоступное хранилище тоже rejected («Хранилище временно
-    недоступно»); отличить его от остальных отказов можно через is_storage_failure."""
+    недоступно»); отличить его от остальных отказов можно через is_storage_failure.
+    Принятый файл расходует лимит загрузок пользователя: при отказе по лимиту у результата
+    есть retry_after. Дубликат и отклонённый файл лимит не тратят."""
     try:
         inspected = inspect_file(content)
     except _Rejected as error:
@@ -220,6 +237,58 @@ def accept_file(
     if found is not None:
         return _duplicate(filename, found)
 
+    refusal = limit_refusal(conn, user_id, filename, reserve=True)
+    if refusal is not None:
+        return refusal
+
+    # Место в лимите занято: если документ не появится, оно возвращается.
+    result = None
+    try:
+        result = _store(
+            conn,
+            user_id=user_id,
+            filename=filename,
+            content=content,
+            source=source,
+            inspected=inspected,
+            sha256=sha256,
+        )
+    finally:
+        if result is None or result.result != "created":
+            limits.release(limits.UPLOADS, user_id)
+    return result
+
+
+def limit_refusal(
+    conn: psycopg.Connection, user_id: int, filename: str, *, reserve: bool = False
+) -> AcceptResult | None:
+    """Отказ по лимитам или None. С reserve занимает место в лимите загрузок (его нужно
+    вернуть, если документ не появится). Без него ничего не расходует: так бот узнаёт об
+    отказе ещё до того, как скачает файл."""
+    try:
+        limits.ensure_room(conn, user_id)
+    except limits.RateLimited as error:
+        return _rejected(filename, error.detail, error.retry_after)
+
+    spend = limits.take if reserve else limits.check
+    try:
+        spend(limits.UPLOADS, user_id)
+    except limits.RateLimited as error:
+        return _rejected(filename, ERROR_UPLOAD_LIMIT, error.retry_after)
+    return None
+
+
+def _store(
+    conn: psycopg.Connection,
+    *,
+    user_id: int,
+    filename: str,
+    content: bytes,
+    source: str,
+    inspected: _Inspected,
+    sha256: str,
+) -> AcceptResult:
+    """Объект в хранилище и строка документа для проверенного нового файла."""
     # Номер документа нужен заранее: он входит в ключ объекта в хранилище.
     row = conn.execute(
         "SELECT nextval(pg_get_serial_sequence('documents', 'id'))"

@@ -73,7 +73,10 @@ def _run(args: list[str], image: bytes, timeout: float) -> str:
     # Один поток OpenMP: worker обрабатывает несколько страниц одновременно, и Tesseract,
     # занявший все ядра, только мешал бы соседям.
     env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
-    flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    # Условие отдельным if: так mypy видит атрибут только на Windows, где он есть.
+    flags = 0
+    if sys.platform == "win32":
+        flags = subprocess.CREATE_NO_WINDOW
 
     try:
         result = subprocess.run(

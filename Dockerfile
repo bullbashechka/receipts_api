@@ -10,4 +10,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 # exec: uvicorn становится главным процессом контейнера и получает сигнал остановки напрямую.
 # --no-access-log: каждый запрос уже пишет в лог RequestContextMiddleware, в JSON.
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn api:app --host 0.0.0.0 --port 8000 --no-access-log"]
+# --no-proxy-headers: адрес клиента берётся из соединения, заголовку X-Forwarded-For приложение
+# верит само и только от адресов из TRUSTED_PROXIES.
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn api:app --host 0.0.0.0 --port 8000 --no-access-log --no-proxy-headers"]

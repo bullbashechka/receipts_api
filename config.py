@@ -5,6 +5,7 @@
 сервис не успевает принять ни одного запроса с неверной конфигурацией.
 """
 
+import ipaddress
 import os
 import re
 import sys
@@ -39,6 +40,14 @@ _URL_SCHEMES: dict[str, tuple[str, ...]] = {
 
 DEFAULT_TESSERACT_LANGS = "rus+kaz+eng"
 _TESSERACT_LANGS = re.compile(r"[A-Za-z0-9_]+(\+[A-Za-z0-9_]+)*")
+
+DEFAULT_WEB_APP_BASE_URL = "http://localhost:8000"
+DEFAULT_TELEGRAM_API_URL = "https://api.telegram.org"
+DEFAULT_METRICS_PORT = "9100"
+
+# Токен бота попадает в адрес запроса, поэтому в нём нет пробелов и слэшей.
+_BOT_TOKEN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
+_BOT_USERNAME = re.compile(r"[A-Za-z0-9_]+")
 
 # Числа секунд этапа 4 и их значения по умолчанию (PRD §6.5, §6.7, решение о бюджете времени:
 # распознавание и разбор получают по 45 секунд на документ, потом включается резервный
@@ -84,6 +93,18 @@ def _url_problem(value: str, schemes: tuple[str, ...]) -> str | None:
         return "в адресе нет имени сервера"
 
     return None
+
+
+Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_networks(value: str) -> tuple[Network, ...]:
+    """Адреса и сети через запятую. ValueError, если какая-то часть не разбирается."""
+    return tuple(
+        ipaddress.ip_network(part.strip(), strict=False)
+        for part in value.split(",")
+        if part.strip()
+    )
 
 
 def validate_env(env: Mapping[str, str]) -> list[str]:
@@ -161,6 +182,16 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
         if not number_ok:
             errors.append(f"{name} должен быть положительным числом секунд")
 
+    errors += _telegram_problems(env)
+
+    try:
+        parse_networks(env.get("TRUSTED_PROXIES", ""))
+    except ValueError:
+        errors.append(
+            "TRUSTED_PROXIES: адреса и сети через запятую, например 10.0.0.5 или "
+            "172.18.0.0/16"
+        )
+
     for name in ("LUNA6_API_URL", "OPENAI_BASE_URL"):
         value = env.get(name, "").strip()
         if value and (problem := _url_problem(value, ("http", "https"))) is not None:
@@ -169,6 +200,36 @@ def validate_env(env: Mapping[str, str]) -> list[str]:
     langs = env.get("TESSERACT_LANGS", "").strip() or DEFAULT_TESSERACT_LANGS
     if not _TESSERACT_LANGS.fullmatch(langs):
         errors.append("TESSERACT_LANGS: коды языков через плюс, например rus+kaz+eng")
+
+    return errors
+
+
+def _telegram_problems(env: Mapping[str, str]) -> list[str]:
+    """Настройки Telegram-бота (этап 6). Без токена бот не используется."""
+    errors: list[str] = []
+
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    username = env.get("TELEGRAM_BOT_USERNAME", "").strip().removeprefix("@")
+    if token and not _BOT_TOKEN.fullmatch(token):
+        # Само значение не показываем: это секрет.
+        errors.append(
+            "TELEGRAM_BOT_TOKEN: ожидается токен вида 123456:ABC-def, который выдаёт BotFather"
+        )
+    if token and not username:
+        errors.append("TELEGRAM_BOT_USERNAME не задан: он нужен для ссылок привязки")
+    elif username and not _BOT_USERNAME.fullmatch(username):
+        errors.append(
+            "TELEGRAM_BOT_USERNAME: имя бота из латинских букв, цифр и подчёркиваний"
+        )
+
+    for name in ("WEB_APP_BASE_URL", "TELEGRAM_API_URL"):
+        value = env.get(name, "").strip()
+        if value and (problem := _url_problem(value, ("http", "https"))) is not None:
+            errors.append(f"{name}: {problem}")
+
+    port = env.get("METRICS_PORT", "").strip() or DEFAULT_METRICS_PORT
+    if not (port.isdecimal() and 1 <= int(port) <= 65535):
+        errors.append("METRICS_PORT должен быть номером порта от 1 до 65535")
 
     return errors
 
@@ -246,3 +307,14 @@ LLM_TIMEOUT_SECONDS = float(_text("LLM_TIMEOUT_SECONDS", "30"))
 # Бюджет времени на документ: когда он исчерпан, сразу включается резервный компонент.
 OCR_BUDGET_SECONDS = float(_text("OCR_BUDGET_SECONDS", "45"))
 PARSE_BUDGET_SECONDS = float(_text("PARSE_BUDGET_SECONDS", "45"))
+
+# Telegram-бот (этап 6). Без токена бот не запускается, а подключение в вебе скрыто.
+TELEGRAM_BOT_TOKEN = _text("TELEGRAM_BOT_TOKEN")
+TELEGRAM_BOT_USERNAME = _text("TELEGRAM_BOT_USERNAME").removeprefix("@")
+TELEGRAM_API_URL = _text("TELEGRAM_API_URL", DEFAULT_TELEGRAM_API_URL).rstrip("/")
+# Адрес веб-приложения для ссылок в сообщениях бота.
+WEB_APP_BASE_URL = _text("WEB_APP_BASE_URL", DEFAULT_WEB_APP_BASE_URL).rstrip("/")
+# Прокси, чьему заголовку X-Forwarded-For верят лимиты запросов (этап 7).
+TRUSTED_PROXIES = parse_networks(_text("TRUSTED_PROXIES"))
+# Порт /health сервиса bot (и метрик, этап 8).
+METRICS_PORT = int(_text("METRICS_PORT", DEFAULT_METRICS_PORT))

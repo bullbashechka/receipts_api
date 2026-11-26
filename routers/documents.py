@@ -6,7 +6,7 @@
 
 import logging
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
 import psycopg
@@ -15,9 +15,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from pydantic import AwareDatetime
 
+import document_actions
+import limits
+from config import APP_TZ
 from db import (
     RegistryFilter,
     apply_patch,
+    cancel_document_notifications,
     change_type,
     delete_document,
     fetch_audit,
@@ -26,14 +30,15 @@ from db import (
     fetch_document_stats,
     fetch_documents,
     fetch_line_states,
+    fetch_summary,
     lock_document,
     reopen_failed,
-    restart_recognition,
     save_audit,
     save_document,
     transition_status,
 )
 from deps import get_current_user_id, job_queue, pool, storage
+from document_actions import NO_SOURCE_FILE, ActionRefused
 from documents import (
     HEADER_MODELS,
     STALE_VERSION_MESSAGE,
@@ -51,6 +56,7 @@ from documents import (
 from logging_setup import bind_log_context
 from models import (
     ActionIn,
+    AttachIn,
     AuditEntryOut,
     ConfirmIn,
     DocumentIn,
@@ -60,6 +66,7 @@ from models import (
     DocumentState,
     ReprocessDegradedOut,
     Stat,
+    SummaryOut,
     TypeIn,
 )
 from review import (
@@ -69,7 +76,10 @@ from review import (
     recheck_document,
     verify_document,
 )
-from storage import StorageUnavailableError, document_prefix
+from storage import (
+    StorageUnavailableError,
+    document_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -227,11 +237,15 @@ def list_documents(
     ] = "-uploaded_at",
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    newer_than: Annotated[int | None, Query(ge=0, le=2**62)] = None,
 ) -> DocumentListOut:
     """Реестр документов (PRD §6.15). Параметры status и ids принимают несколько значений:
-    ?status=needs_review&status=verified, ?ids=3,5,8."""
+    ?status=needs_review&status=verified, ?ids=3,5,8. newer_than=<id> оставляет только
+    документы с большим номером: по нему интерфейс считает новые поступления."""
     if statuses:
         filters = replace(filters, statuses=[status.value for status in statuses])
+    if newer_than is not None:
+        filters = replace(filters, newer_than=newer_than)
 
     with pool.connection() as conn:
         return fetch_documents(
@@ -244,9 +258,32 @@ def list_documents(
         )
 
 
+@router.get("/documents/summary")
+def get_documents_summary(
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> SummaryOut:
+    """Сводка реестра для плиток и счётчиков: документы по статусам, проверенные в текущем
+    месяце по часам системы, число прочитанных в резервном режиме. Объявлена раньше
+    /documents/{document_id}, иначе «summary» был бы принят за номер документа."""
+    now = datetime.now(APP_TZ)
+    month_start = datetime(now.year, now.month, 1, tzinfo=APP_TZ)
+    month_end = datetime(
+        now.year + (now.month == 12), now.month % 12 + 1, 1, tzinfo=APP_TZ
+    )
+    with pool.connection() as conn:
+        return fetch_summary(
+            conn=conn, user_id=user_id, month_start=month_start, month_end=month_end
+        )
+
+
 @router.post(
     "/documents/reprocess-degraded",
-    responses={401: {"description": "нет или неверный токен"}},
+    responses={
+        401: {"description": "нет или неверный токен"},
+        429: {
+            "description": "превышен лимит повторного распознавания или очередь полна"
+        },
+    },
 )
 def reprocess_degraded_documents(
     user_id: Annotated[int, Depends(get_current_user_id)],
@@ -254,22 +291,37 @@ def reprocess_degraded_documents(
     """«Распознать заново все из резервного режима»: документы «на проверке», прочитанные
     резервным OCR или разобранные правилами, уходят на повторное распознавание. Исправленное
     человеком сохраняется, как при «Распознать заново». Выбирает человек, когда сервисы
-    восстановились: документ, который меняется сам, пока его правят, сбивал бы с толку."""
+    восстановились: документ, который меняется сам, пока его правят, сбивал бы с толку.
+    Всё действие расходует лимит повторного распознавания один раз. Отправляется столько,
+    сколько помещается в предел обработки, начиная с самых старых."""
     queued: list[int] = []
 
     with pool.connection() as conn:
-        # Документы блокируются по возрастанию номера, как и везде (зависимые копии новее).
-        for document_id in fetch_degraded_document_ids(conn=conn, user_id=user_id):
-            state = lock_document(conn=conn, document_id=document_id, user_id=user_id)
-            if state is None or state.status != Status.NEEDS_REVIEW:
-                continue
-            _restart(conn, state, document_id, user_id, bulk=True)
-            queued.append(document_id)
+        candidates = fetch_degraded_document_ids(conn=conn, user_id=user_id)
+        if candidates:
+            limits.ensure_room(conn, user_id)
+            room = limits.room_left(conn, user_id)
+            limits.take(limits.REPROCESS, user_id)
+
+            # Документы блокируются по возрастанию номера, как и везде (зависимые копии
+            # новее).
+            for document_id in candidates:
+                if len(queued) >= room:
+                    break
+                state = lock_document(
+                    conn=conn, document_id=document_id, user_id=user_id
+                )
+                if state is None or state.status != Status.NEEDS_REVIEW:
+                    continue
+                document_actions.restart(conn, state, document_id, user_id, bulk=True)
+                queued.append(document_id)
 
     for document_id in queued:
-        _requeue(user_id, document_id)
+        document_actions.requeue(user_id, document_id)
 
-    return ReprocessDegradedOut(count=len(queued), document_ids=queued)
+    return ReprocessDegradedOut(
+        count=len(queued), total=len(candidates), document_ids=queued
+    )
 
 
 @router.get(
@@ -443,6 +495,7 @@ def remove_document(
             raise RuntimeError("документ исчез под блокировкой")
 
         delete_document(conn=conn, document_id=document_id, user_id=user_id)
+        cancel_document_notifications(conn, document_id)
 
         save_audit(
             conn=conn,
@@ -578,9 +631,6 @@ def unconfirm_document(
     return document
 
 
-NO_SOURCE_FILE = "Нет исходного файла для распознавания"
-
-
 def _lock_for_action(
     conn: psycopg.Connection, document_id: int, user_id: int, version: int
 ) -> DocumentState:
@@ -617,8 +667,14 @@ _ACTION_RESPONSES: dict[int | str, dict[str, Any]] = {
     409: {"description": "карточка устарела или действие недоступно в этом статусе"},
 }
 
+# Действия, после которых документ снова идёт на распознавание.
+_RECOGNITION_RESPONSES: dict[int | str, dict[str, Any]] = {
+    **_ACTION_RESPONSES,
+    429: {"description": "превышен лимит повторного распознавания или очередь полна"},
+}
 
-@router.post("/documents/{document_id}/type", responses=_ACTION_RESPONSES)
+
+@router.post("/documents/{document_id}/type", responses=_RECOGNITION_RESPONSES)
 def choose_document_type(
     document_id: int,
     body: TypeIn,
@@ -638,6 +694,10 @@ def choose_document_type(
             return _reread(conn, document_id, user_id)
 
         queued = change_type(conn=conn, document_id=document_id, new_type=body.type)
+        if queued:
+            # Отказ откатывает транзакцию вместе со сменой типа.
+            limits.ensure_room(conn, user_id, excluding=document_id)
+            limits.take(limits.REPROCESS, user_id)
 
         save_audit(
             conn=conn,
@@ -665,50 +725,7 @@ def choose_document_type(
     return document
 
 
-def _restart(
-    conn: psycopg.Connection,
-    state: DocumentState,
-    document_id: int,
-    user_id: int,
-    **extra: Any,
-) -> None:
-    """Общая часть «Распознать заново» и массового действия: документ снова «загружен», в
-    журнал идёт запись «распознан заново» с тем, что сохранено из правок человека."""
-    restart = restart_recognition(conn=conn, document_id=document_id)
-
-    save_audit(
-        conn=conn,
-        owner_id=user_id,
-        action="reprocessed",
-        document_id=document_id,
-        details={
-            "run_number": restart.run_number,
-            "previous_status": state.status.value,
-            "type_kept": state.type_source == "user",
-            "kept_fields": restart.kept_fields,
-            "kept_lines": restart.kept_lines,
-            **extra,
-        },
-    )
-
-    recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
-
-
-def _requeue(user_id: int, document_id: int) -> None:
-    """После коммита. Сначала убираются страницы прошлого прогона, потом задание: иначе
-    быстрый worker успел бы записать новые страницы, и мы стёрли бы их."""
-    try:
-        storage.delete_prefix(f"{document_prefix(user_id, document_id)}pages/")
-    except (StorageUnavailableError, ClientError):
-        logger.warning(
-            "страницы прошлого прогона не удалены", extra={"stage": "reprocess"}
-        )
-
-    # Redis недоступен: документ «загружен», его поставит в очередь задача возврата.
-    job_queue.enqueue(document_id)
-
-
-@router.post("/documents/{document_id}/reprocess", responses=_ACTION_RESPONSES)
+@router.post("/documents/{document_id}/reprocess", responses=_RECOGNITION_RESPONSES)
 def reprocess_document(
     document_id: int,
     body: ActionIn,
@@ -726,10 +743,12 @@ def reprocess_document(
         if state.status not in (Status.NEEDS_REVIEW, Status.FAILED):
             raise _refuse_status(state)
 
-        _restart(conn, state, document_id, user_id)
+        limits.ensure_room(conn, user_id)
+        limits.take(limits.REPROCESS, user_id)
+        document_actions.restart(conn, state, document_id, user_id)
         document = _reread(conn, document_id, user_id)
 
-    _requeue(user_id, document_id)
+    document_actions.requeue(user_id, document_id)
 
     return document
 
@@ -758,3 +777,39 @@ def fill_document_manually(
         )
 
         return _reread(conn, document_id, user_id)
+
+
+@router.post(
+    "/documents/{document_id}/attach",
+    responses={
+        **_RECOGNITION_RESPONSES,
+        404: {
+            "description": "документ или документ, к которому присоединяют, не найден"
+        },
+        422: {"description": "документ присоединяют к самому себе"},
+        503: {"description": "хранилище недоступно"},
+    },
+)
+def attach_document(
+    document_id: int,
+    body: AttachIn,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    """«Присоединить к документу»: документ (обычно второй лист накладной, снятый отдельно)
+    становится следующими страницами документа target_id. Его файл переезжает к цели, сам он
+    удаляется (в журнале остаётся снимок), а цель распознаётся заново со всеми страницами;
+    правки человека в цели сохраняются, как при «Распознать заново». Ответ: документ-цель."""
+    bind_log_context(document_id=document_id)
+    try:
+        with pool.connection() as conn:
+            document_actions.attach(
+                conn, user_id, document_id, body.target_id, body.version
+            )
+            result = _reread(conn, body.target_id, user_id)
+    except ActionRefused as error:
+        raise HTTPException(
+            status_code=error.status, detail=error.detail, headers=error.headers
+        ) from None
+
+    document_actions.finish_attach(user_id, document_id, body.target_id)
+    return result

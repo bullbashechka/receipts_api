@@ -103,6 +103,51 @@ def test_recognition_settings_have_defaults_and_luna6_may_be_unset():
     assert result.returncode == 0, result.stderr
 
 
+def test_telegram_settings_have_defaults_and_the_bot_may_be_unconfigured():
+    result = import_config(
+        TELEGRAM_BOT_TOKEN="",
+        TELEGRAM_BOT_USERNAME="",
+        WEB_APP_BASE_URL="",
+        TELEGRAM_API_URL="",
+        METRICS_PORT="",
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
+def test_start_with_a_bot_token_but_without_the_bot_name_fails():
+    token = "123456:distinctive-bot-token"
+
+    result = import_config(TELEGRAM_BOT_TOKEN=token, TELEGRAM_BOT_USERNAME="")
+
+    assert result.returncode != 0
+    assert "TELEGRAM_BOT_USERNAME" in result.stderr
+    assert token not in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TELEGRAM_BOT_TOKEN", "123456:broken token"),
+        ("TELEGRAM_BOT_USERNAME", "my bot"),
+        ("WEB_APP_BASE_URL", "ftp://receipts.example"),
+        ("TELEGRAM_API_URL", "not a url"),
+        ("METRICS_PORT", "abc"),
+        ("METRICS_PORT", "70000"),
+    ],
+    ids=lambda value: value,
+)
+def test_start_with_bad_telegram_settings_fails(name, value):
+    result = import_config(**{name: value})
+
+    assert result.returncode != 0
+    assert name in result.stderr
+    assert "Traceback" not in result.stderr
+    if name == "TELEGRAM_BOT_TOKEN":
+        assert value not in result.stderr
+
+
 def parse_env_example() -> dict[str, str]:
     values = {}
     for line in (ROOT / ".env.example").read_text().splitlines():
@@ -118,6 +163,20 @@ def prd_env_names() -> list[str]:
     prd = (ROOT / "PRD.md").read_text()
     section = prd.split("## 12. Переменные окружения", 1)[1].split("## 13.", 1)[0]
     return re.findall(r"^\| `([A-Z0-9_]+)` \|", section, flags=re.MULTILINE)
+
+
+@pytest.mark.parametrize("value", ["proxy.local", "10.0.0.1, 300.1.1.1", "10.0.0.0/40"])
+def test_start_with_bad_trusted_proxies_fails(value):
+    result = import_config(TRUSTED_PROXIES=value)
+
+    assert result.returncode != 0
+    assert "TRUSTED_PROXIES" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_trusted_proxies_are_addresses_and_networks_or_nothing():
+    for value in ("", "10.0.0.1, 172.18.0.0/16, ::1,"):
+        assert import_config(TRUSTED_PROXIES=value).returncode == 0
 
 
 def test_env_example_lists_every_variable_from_prd():

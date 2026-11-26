@@ -2,13 +2,13 @@
 
 # Receipts API
 
-A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Every document goes through automatic checks (arithmetic, VAT, BIN, duplicates), a person confirms it, and verified documents can be searched in a registry and exported to Excel. You can also upload photos, scans and PDFs of documents: they are stored, queued and picked up by a background worker (see "Uploading files" in the examples). A worker also reads the pictures: it straightens the photo, reads the text (the luna6 model, with Tesseract as the fallback), finds the type of the document, reads the QR code, extracts the fields with a language model (with a rule-based fallback) and gives every value a confidence (see "Recognition"). The service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`; the web interface and the Telegram bot are still to come (see Plans).
+A service for keeping receipts and delivery notes. It stores cash-register receipts and Kazakhstan delivery notes of form Z-2 ("Накладная на отпуск запасов на сторону") that you enter by hand: header fields, lines, the confidence and source of every value and a journal of changes. From the receipts it builds a spending summary by category. Every document goes through automatic checks (arithmetic, VAT, BIN, duplicates), a person confirms it, and verified documents can be searched in a registry and exported to Excel. You can also upload photos, scans and PDFs of documents: they are stored, queued and picked up by a background worker (see "Uploading files" in the examples). A worker also reads the pictures: it straightens the photo, reads the text (the luna6 model, with Tesseract as the fallback), finds the type of the document, reads the QR code, extracts the fields with a language model (with a rule-based fallback) and gives every value a confidence (see "Recognition"). The service is being reworked into a system that recognises cash-register receipts and Z-2 delivery notes, as described in `PRD.md`; Documents also arrive from Telegram: the bot takes photos, files and albums and sends back the result of recognition (see "Telegram bot"); the later stages are in Plans.
 
 Every user sees only their own documents. You sign in with email and password, and after that requests carry a JWT.
 
 ## Stack
 
-Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), OpenCV and numpy (preprocessing, QR codes), Tesseract (fallback OCR), luna6 and OpenAI over httpx (recognition), Docker, pytest, pip-tools (dependency lock files).
+Python 3.12, FastAPI, PostgreSQL, Redis, psycopg 3, Pydantic, Alembic, PyJWT, argon2, openpyxl (Excel), MinIO (S3 storage, boto3), Pillow, pillow-heif, pypdf and pypdfium2 (reading uploaded files), OpenCV and numpy (preprocessing, QR codes), Tesseract (fallback OCR), luna6 and OpenAI over httpx (recognition), the Telegram Bot API over httpx and segno (the QR code of the linking link), a web interface in plain ES modules without a build step (Onest and JetBrains Mono fonts), Docker, pytest, Playwright (browser tests), pip-tools (dependency lock files).
 
 ## Running it
 
@@ -26,9 +26,11 @@ Fill in the empty secrets in `.env`. Generate each one with `openssl rand -hex 3
 
 The passwords are inserted into connection addresses, so use letters and digits (the hex string from the command above is fine). If you pick a password by hand, encode special characters in it (`@` becomes `%40`). At startup the service checks the addresses and names the problem if one doesn't parse.
 
-`APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. Recognition uses two outside services, both optional: `OPENAI_API_KEY` (and `OPENAI_BASE_URL`, `LLM_MODEL`) for the language model that extracts the fields, and `LUNA6_API_URL`, `LUNA6_API_KEY`, `LUNA6_MODEL` for the main OCR model. Without the OpenAI key the fields are extracted by rules ("fallback parse"), without luna6 settings the text is read by Tesseract ("fallback OCR"): the service works either way. **The pictures of the pages go to luna6 and the recognised text goes to OpenAI.** A Z-2 contains personal data (names of the people who sign it, a sole proprietor's IIN), and sending such data abroad is regulated by law, so settle that before you use real documents; the service doesn't hide anything from the outside services. `OCR_BUDGET_SECONDS` and `PARSE_BUDGET_SECONDS` (45 each) limit how long one document may wait for luna6 and for the model before the fallback takes over; `TESSERACT_LANGS` and `TESSERACT_CMD` configure the fallback OCR.
+`APP_TIMEZONE` (`Asia/Almaty` by default) is the time zone in which a date and time without an offset are read. Change it only if you work in another zone. Recognition uses two outside services, both optional: `OPENAI_API_KEY` (and `OPENAI_BASE_URL`, `LLM_MODEL`) for the language model that extracts the fields, and `LUNA6_API_URL`, `LUNA6_API_KEY`, `LUNA6_MODEL` for the main OCR model. Without the OpenAI key the fields are extracted by rules ("fallback parse"), without luna6 settings the text is read by Tesseract ("fallback OCR"): the service works either way. For luna6 at OpenAI that is `LUNA6_API_URL=https://api.openai.com/v1` and `LUNA6_MODEL=gpt-6-luna`, with the same key in `LUNA6_API_KEY` and `OPENAI_API_KEY`. **The pictures of the pages go to luna6 and the recognised text goes to OpenAI.** A Z-2 contains personal data (names of the people who sign it, a sole proprietor's IIN), and sending such data abroad is regulated by law, so settle that before you use real documents; the service doesn't hide anything from the outside services. `OCR_BUDGET_SECONDS` and `PARSE_BUDGET_SECONDS` (45 each) limit how long one document may wait for luna6 and for the model before the fallback takes over; `TESSERACT_LANGS` and `TESSERACT_CMD` configure the fallback OCR.
 
 Uploaded files go to MinIO. Set `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in `.env` (any values, the password at least 8 characters). Compose gives the app the same pair, and for a run without Docker put the same values into `S3_ACCESS_KEY` and `S3_SECRET_KEY`. The bucket (`S3_BUCKET`) is created on the first start. `WORKER_CONCURRENCY` (2 by default) is how many documents one worker processes at the same time.
+
+The Telegram bot is optional. To turn it on, create a bot with [@BotFather](https://t.me/BotFather) (`/newbot`) and put `TELEGRAM_BOT_TOKEN` (a secret) and `TELEGRAM_BOT_USERNAME` (the bot's name without `@`) into `.env`. `WEB_APP_BASE_URL` is the address of the web application used in the bot's links: for a public domain the link comes as a button, for `localhost` and IP addresses (a local network) as plain text, and it opens only from a device on that network. One bot can run in one place only: two running instances with the same token get in each other's way. Without a token the `bot` service just waits, and connecting Telegram is hidden in the web application.
 
 Then start everything in Docker:
 
@@ -36,11 +38,13 @@ Then start everything in Docker:
 docker compose up -d --build
 ```
 
-Compose starts the API on port 8000, the main database on 5432, the test database on 5433, Redis on 6379, a separate Redis for tests on 6380, MinIO on 9000 (its admin console is on 9001), a separate MinIO for tests on 9002 and two replicas of `worker`, the background processor of the queue. The databases, both Redis instances and both MinIO instances listen on `127.0.0.1` only, so nobody on the local network can reach them. Redis runs with a password and keeps its data in a volume. The test database lives in memory and is empty after every restart. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
+Compose starts the API on port 8000, the main database on 5432, the test database on 5433, Redis on 6379, a separate Redis for tests on 6380, MinIO on 9000 (its admin console is on 9001), a separate MinIO for tests on 9002, two replicas of `worker`, the background processor of the queue, and one instance of `bot`, the Telegram bot (it publishes no ports). The databases, both Redis instances and both MinIO instances listen on `127.0.0.1` only, so nobody on the local network can reach them. Redis runs with a password and keeps its data in a volume. The test database lives in memory and is empty after every restart. `--build` rebuilds the API image, so the container gets the current code. The API container waits until the database passes its health check, applies the migrations and only then starts the server. Inside Docker the database and Redis addresses are set in `docker-compose.yml` with the service names `db` and `cache_redis`, so the localhost addresses in `.env` don't need changing.
 
 Postgres sets its password when the database is first created, and changing `POSTGRES_PASSWORD` later doesn't change it. If you ran the project before this setting existed, recreate the database with `docker compose down -v`. That deletes its data.
 
-API docs once it's running: http://127.0.0.1:8000/docs
+The web interface once it's running: http://127.0.0.1:8000/ (the root redirects to `/ui/`). API docs: http://127.0.0.1:8000/docs
+
+New expense categories are added by an administrator: `docker compose exec api python manage.py categories add --name "Stationery"` (`categories list` shows them all). The interface only lets people choose a category: one created by a user would appear for everybody.
 
 For development with auto-reload, run only the database and Redis in Docker and the API on your machine:
 
@@ -49,12 +53,14 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 docker compose up -d db cache_redis minio
 alembic upgrade head
-fastapi dev api.py
+fastapi dev api.py --no-proxy-headers
 # in a second terminal:
 python worker.py
+# in a third one, if Telegram is set up:
+python bot.py
 ```
 
-In this mode the app takes the addresses from `.env`. Without `python worker.py` uploaded documents stay in the status "uploaded".
+In this mode the app takes the addresses from `.env`. Without `python worker.py` uploaded documents stay in the status "uploaded". The `--no-proxy-headers` flag makes the client address come from the connection: the application trusts `X-Forwarded-For` itself, and only from `TRUSTED_PROXIES` (see "Rate limits").
 
 The worker needs [Tesseract](https://github.com/tesseract-ocr/tesseract) with the language packs `rus`, `kaz`, `eng` and the orientation data `osd` (`apt install tesseract-ocr tesseract-ocr-rus tesseract-ocr-kaz tesseract-ocr-eng tesseract-ocr-osd`; the Docker image has them). On Windows install the build from UB Mannheim and add the `kaz` file to its `tessdata` folder; the program is found in `%LOCALAPPDATA%\Programs\Tesseract-OCR` or `Program Files`, or set `TESSERACT_CMD`. To try the recognition on one file without a database, run `python scripts/recognize_file.py photo.jpg` (add `--no-llm` or `--no-luna6` to skip the outside services).
 
@@ -135,7 +141,8 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | GET | /me | Current user | yes |
 | POST | /documents | Enter a receipt or a Z-2 delivery note by hand | yes |
 | POST | /documents/upload | Upload 1 to 20 files (JPG, PNG, HEIC, PDF): each becomes a document and is queued | yes |
-| GET | /documents | Registry: your documents with filters, search and sorting, paginated | yes |
+| GET | /documents | Registry: your documents with filters, search and sorting, paginated; `newer_than=<id>` keeps only newer ones | yes |
+| GET | /documents/summary | Registry summary: documents by status, verified this month, how many were read in a fallback mode | yes |
 | GET | /documents/stats | Your spending by category over a period | yes |
 | GET | /documents/{id} | One of your documents: fields, lines, confidence and source of every value | yes |
 | PATCH | /documents/{id} | Edit the fields and lines of a document that needs review | yes |
@@ -145,16 +152,21 @@ In Swagger, click Authorize at the top of the page and paste the token without t
 | POST | /documents/{id}/type | Choose the type (`receipt` or `z2`) of a document that needs review or failed; if its text is known, the fields are extracted again from it without new OCR | yes |
 | POST | /documents/{id}/reprocess | Recognise again: queues the document, keeps what you corrected and extracts the rest anew | yes |
 | POST | /documents/reprocess-degraded | Recognise again all your documents that were read by the fallback OCR or parsed by rules | yes |
+| POST | /documents/{id}/attach | Attach the document (a second sheet photographed separately) to another one as its next pages; the other document is recognised again | yes |
 | POST | /documents/{id}/manual | Open a document whose processing failed for manual entry | yes |
 | GET | /documents/{id}/file | Download the original file | yes |
 | GET | /documents/{id}/pages/{n}/image | A page as PNG, `variant=original` or `processed` | yes |
-| GET | /documents/{id}/ocr-text | The recognised text, page by page | yes |
+| GET | /documents/{id}/ocr-text | The recognised text, page by page, and where the current field values lie in it (`matches`) | yes |
 | GET | /documents/{id}/export.xlsx | Download a verified document as Excel | yes |
 | GET | /exports/registry.xlsx | Download the registry of verified documents as Excel | yes |
 | GET | /documents/{id}/audit | Who changed what in a document, and when | yes |
+| POST | /telegram/link-code | A one-time link and QR code that connect Telegram (valid for 15 minutes) | yes |
+| GET | /telegram/link | Whether Telegram is connected, the user name and the date | yes |
+| DELETE | /telegram/link | Disconnect Telegram, answers 204 | yes |
 | GET | /vat-rates | VAT rates with the dates they apply | no |
 | POST | /categories | Create a category | yes |
 | GET | /categories | List categories | no |
+| GET | /meta | Field descriptions, status and check names, time zone and thresholds for the interface | no |
 | GET | /ping | Health check | no |
 
 Response codes:
@@ -164,8 +176,31 @@ Response codes:
 - 404: the document doesn't exist or belongs to someone else;
 - 409: the email is already registered, or a category with that name already exists; the document was changed in another window (an old `version`); the action isn't available in the document's current status; a document can't be confirmed until its warnings are accepted (the list is in `detail.warnings`);
 - 413: the body of an upload is too large;
+- 429: a limit is exceeded (see "Rate limits"), the `Retry-After` header says in how many seconds to try again;
 - 422: the data failed validation (an amount with more than two decimals or above the limit, a quantity of zero or with more than three decimals, a BIN that isn't twelve digits, an impossible date, a field that belongs to the other document type, a category in a Z-2 line, more than 500 lines), or the period bounds have no time zone or the end comes before the start, or required fields aren't filled in at confirmation, or there are no verified documents to export to Excel or more than 5000 of them, or an upload has no files or more than twenty;
-- 503: the file storage is down and an upload had no accepted file (the header `Retry-After: 30`), or a file can't be read from it.
+- 503: the file storage is down and an upload had no accepted file (the header `Retry-After: 30`), or a file can't be read from it, or the Telegram bot isn't configured (`POST /telegram/link-code`), or the database does not answer («Сервис временно недоступен, повторите позже», `Retry-After: 5`).
+
+## Rate limits
+
+Fixed-window counters live in Redis; a window starts with the first action.
+
+| What | Limit |
+|---|---|
+| Sign-in: failed attempts per "address + email" pair | 5 a minute |
+| Sign-in: all attempts from one address | 20 a minute |
+| Registrations from one address | 10 an hour |
+| Accepted files of a user (web and Telegram together) | 100 an hour |
+| "Recognise again", a type change that parses again and "Reprocess all" (one press) | 30 an hour |
+| A user's documents in "uploaded" and "processing" | no more than 200 at once |
+| Telegram link code | 10 an hour per user |
+| `/start` with a wrong code | 10 an hour per Telegram account |
+| The instruction to an unlinked user in the bot | 1 a minute per chat |
+
+- A refusal is 429 with `Retry-After` and the text «Слишком много запросов, повторите через N секунд (минут)». A successful sign-in doesn't spend the pair limit, and a block covers only the "address + email" pair, so someone guessing from another computer doesn't lock the owner out.
+- Only accepted files spend the upload limit: duplicates and rejected files don't count. In the upload response a file over the limit has `error` «Превышен лимит загрузок» and `retry_after` in seconds; if every file of a request is rejected by a limit, the answer is 429. The web interface doesn't give such files up: they wait in the list («Превышен лимит загрузок. Продолжу в 14:32») and are sent by themselves, and a waiting file can be removed. The bot replies «Превышен лимит загрузок, повторите через N минут» and doesn't download the file.
+- The cap of 200 documents is counted in the database and works without Redis. It also covers "Recognise again" and a type change that parses again. "Reprocess all" sends as many as fit, the oldest first, and reports `count` and `total`; the interface shows «Отправлено 150 из 230. Остальные отправьте, когда эти распознаются».
+- Without Redis the other limits are not applied, and this is logged.
+- The client address comes from the connection. `X-Forwarded-For` is read only if the connection comes from an address in `TRUSTED_PROXIES` (addresses and networks separated by commas, for example `10.0.0.5,172.18.0.0/16`), and the rightmost untrusted address is taken. **In Docker on a Mac** the application sees every request from the single Docker gateway address (checked: `172.17.0.1`), so the per-address limits are shared there: 20 sign-in attempts a minute and 10 registrations an hour for the whole team. To count them separately, put a reverse proxy in front of the application that writes the real address into `X-Forwarded-For`, and add its address to `TRUSTED_PROXIES`.
 
 ## Examples
 
@@ -429,7 +464,7 @@ GET /vat-rates
 
 `valid_from` and `valid_to` are included in the period, and an empty one means no limit. Five rates are added by a migration: 12% until 31.12.2025, 16% and 5% from 01.01.2026, 0% and "no VAT".
 
-Uploading files. `files` is a multipart field with one to twenty files (JPG, PNG, HEIC or PDF, up to 10 MB each; a PDF up to 10 pages and not password protected; an image up to 50 megapixels). The format is read from the content, not from the name. The answer is `202` with a result for every file, in the order they were sent: `created`, `duplicate` (the same file was uploaded before, and the existing `document_id` comes back with its `document_status`) or `rejected` with the reason in `error`. If the storage is down and no file was accepted, the answer is `503` with `Retry-After: 30` and the same list. An accepted file becomes a document with the status "uploaded" and the type `unknown`. The worker decodes its pages and moves it to "needs review". Reading the fields from the picture is the next stage, so for now you choose the type and fill the fields in yourself.
+Uploading files. `files` is a multipart field with one to twenty files (JPG, PNG, HEIC or PDF, up to 10 MB each; a PDF up to 10 pages and not password protected; an image up to 50 megapixels). The format is read from the content, not from the name. The answer is `202` with a result for every file, in the order they were sent: `created`, `duplicate` (the same file was uploaded before, and the existing `document_id` comes back with its `document_status`) or `rejected` with the reason in `error` (and, for a limit, `retry_after`). If the storage is down and no file was accepted, the answer is `503` with `Retry-After: 30` and the same list. An accepted file becomes a document with the status "uploaded" and the type `unknown`. The worker decodes its pages and moves it to "needs review". Reading the fields from the picture is the next stage, so for now you choose the type and fill the fields in yourself.
 
 ```bash
 curl -X POST http://127.0.0.1:8000/documents/upload \
@@ -439,8 +474,8 @@ curl -X POST http://127.0.0.1:8000/documents/upload \
 
 ```json
 [
-  {"filename": "receipt.jpg", "result": "created", "document_id": 42, "document_status": null, "error": null},
-  {"filename": "invoice.pdf", "result": "rejected", "document_id": null, "document_status": null, "error": "PDF содержит больше 10 страниц"}
+  {"filename": "receipt.jpg", "result": "created", "document_id": 42, "document_status": null, "error": null, "retry_after": null},
+  {"filename": "invoice.pdf", "result": "rejected", "document_id": null, "document_status": null, "error": "PDF содержит больше 10 страниц", "retry_after": null}
 ]
 ```
 
@@ -460,14 +495,42 @@ A worker takes each uploaded document through these stages and saves the result 
 
 The slow-service budget: 45 seconds to read the text and 45 to detect the type and parse; when it is spent the fallback starts at once, so a document never waits for minutes for a sluggish service.
 
-"Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends all the documents that were read in a fallback mode through the main pipeline again.
+A second sheet of an invoice photographed on its own becomes a separate document without a type, number, date or total. Such a sheet gets `continuation_of`: the document uploaded just before it (within 10 minutes, same source), and the card offers «Присоединить к № N». `POST /documents/{id}/attach` with `{"version": 3, "target_id": 12}` moves its file to document 12 as the next pages, deletes the sheet (its snapshot stays in the journal) and recognises document 12 again, keeping your edits. Uploading the same sheet file again is a duplicate of document 12. In Telegram the same is one button: the summary of a second sheet comes after the summary of its invoice and asks «Присоединить к № 12?», and after attaching the bot sends the summary of the joined invoice.
+
+"Recognise again" keeps what you corrected (the fields you edited, and the lines if you changed them) and extracts everything else anew; if the system finds a different type this time, the old edits are dropped. When luna6 or OpenAI is back, `POST /documents/reprocess-degraded` sends the documents that were read in a fallback mode through the main pipeline again and answers `{count, total, document_ids}` (`count` is smaller than `total` if there wasn't enough room in processing).
+
+## Telegram bot
+
+The bot is the second way to send a document: photographing a receipt and forwarding it in the messenger is quicker than opening the site. Documents are checked and confirmed only in the web application. The bot receives messages by long polling (`getUpdates`), so no public address or webhook is needed, and it runs as a separate process, `python bot.py`.
+
+- **Connecting.** On the "Telegram" screen the user presses "Connect Telegram", opens the one-time link (or scans the QR code) and presses "Start". One Telegram is connected to at most one account and the other way round; a new link of an account replaces the old one and the old chat is told. Only the SHA-256 of the code is stored.
+- **Documents.** Photos and files (JPG, PNG, HEIC, PDF up to 10 MB; a multi-page PDF is one document) go through the same function as web uploads, with the source "Telegram"; a duplicate gets a link to the existing document. A file over 10 MB is refused without downloading it. An album gives one document per file and a single reply. The bot works in private chats only; an unconnected user gets instructions at most once a minute and their files are not downloaded.
+- **Limits.** The upload limit is shared with the web upload. The bot checks it, and the cap of 200 documents in processing, before downloading a file; in an album the files that didn't fit are listed in the single reply. After 10 wrong link codes in an hour even the right one is refused.
+- **The result.** After the first recognition the bot sends a summary: type, number and date, the counterparty with BIN/IIN, total and VAT, the number of lines and of fields to check, the status, a note about the fallback mode and a link to the card, or on failure the reason and advice. If the document has meanwhile been confirmed, deleted or sent to recognition again, the summary is not sent. After "Recognise again" or a type change in the web application there is no new summary. A poor-quality compressed photo gets the advice to send it as a file.
+- **Commands.** `/start`, `/help`, `/status` (the last five documents from any channel), `/unlink`.
+- **Reliability.** Each update, the long-polling offset and the reply are written to PostgreSQL in one transaction, so a restart neither accepts a file twice nor loses a reply. Replies and summaries live in an outbox table: a worker retries them after 5, 10, 20… seconds (at most 10 minutes), stops for a user who blocked the bot and marks them "expired" after 72 hours. A notification is written in the same transaction as the document's new status. Telegram being down for however long doesn't get in the way of intake and recognition.
+- **Liveness.** `bot` answers `GET /health` (port `METRICS_PORT`, 9100) with 503 if there has been no successful `getUpdates` for more than two minutes.
+
+## Web interface
+
+The API serves the interface itself: http://127.0.0.1:8000/ redirects to `/ui/`. It is a single-page application in plain ES modules, with no build step and no framework (the `static/` directory), in Russian, designed for a window of 1280 px or wider; on a narrow screen (for example from a link in the Telegram bot) the screens stack into one column. Its look is described by the design system "Cheques and invoices" (in Russian, "Чеки и накладные"): tokens in `static/css/tokens.css`, styles in `static/css/app.css`, icons in `static/js/icons.js`, the Onest and JetBrains Mono fonts (SIL OFL, license texts next to them) in `static/fonts/`.
+
+- **Sign-in and registration.** A sign-in lasts 30 days in every browser tab: the refresh token lives in `localStorage`, the access token only in page memory. A link to a document card without a session opens the sign-in screen and then the card. If the sign-in stops working mid-task, a "Sign in again" window appears over the screen and nothing typed is lost. "Sign out" signs out in all tabs at once.
+- **Upload.** Files can be dropped anywhere in the window. Each file goes in its own request (three at a time) with its own progress; a file that is too big is rejected without being sent. A duplicate links to the existing document and, for one that failed, suggests "Reprocess". Uploading continues while you look at other screens. When the upload limit runs out or 200 documents are already in processing, the remaining files wait with a note saying when they will be sent by themselves. A line under the list says images and text go to luna6 and OpenAI.
+- **Registry.** A status summary (a tile sets the filter), filters, search, sorting and pages, all kept in the address, so "Back" from a card returns the same selection. Rows being processed refresh every 3 seconds. New documents (from another tab or the bot) are not inserted into the table by themselves: a "New documents: N, show" banner appears above it. Bulk delete, "Registry to Excel" (with the number of verified documents) and "Reprocess all" for documents read in a fallback mode.
+- **Document card.** The image on the left (wheel zoom, drag, pages, original / processed), fields, lines and checks on the right; the border between them can be dragged. Uncertain fields are yellow with a percentage, fields of failed checks red with the text of the check. Edits are saved automatically when you leave a field or a cell (there is no Save button), and a deleted line can be restored for 5 seconds. The "OCR text" tab highlights the value of the selected field, "History" shows the journal. At the bottom are the actions for the status: Confirm (with the warnings window), Unconfirm, Reprocess, Change type, Fill manually, Download Excel, Delete.
+- **Manual entry.** The same form without an image: "Save" and "Save and confirm". Leaving a filled form asks for confirmation.
+- **Expenses.** Spending by category over a period (this month, last month, this year or your own dates; the end is included) with a share and a total, optionally with unverified receipts. Return receipts are not subtracted yet.
+- **Telegram.** Connecting by link or QR code with a countdown: the screen notices the link by itself, shows the name and the date, and disconnecting asks for confirmation. Without a configured bot there is nothing to connect.
+
+Interface security: the `Content-Security-Policy` header (`default-src 'self'`) is set only on the interface pages, so Swagger at `/docs` works as before. The interface has no inline scripts, no `style` attributes and no resources from other domains, and data is rendered without `innerHTML`.
 
 ## Data schema
 
-Ten tables:
+Fifteen tables:
 
 - `users`: email (unique regardless of letter case), password hash, registration time;
-- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, `web`, later `telegram`), a version for edits, the uploaded file (name, format, SHA-256, number of pages), the number of the recognition run, who chose the type (`type_source`) and the reason of a processing error, the OCR engine and the parse mode, what recognition found besides the fields (QR data, flags), all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
+- `documents`: one row per document: its owner, type (`receipt`, `z2`), status, source (`manual`, `web`, `telegram`), a version for edits, the uploaded file (name, format, SHA-256, number of pages), the number of the recognition run, who chose the type (`type_source`) and the reason of a processing error, the OCR engine and the parse mode, what recognition found besides the fields (QR data, flags), all fields in `fields` (JSONB, each as value, confidence and source), and a few columns copied from the fields for filters and sorting (number, date, counterparty name and BIN, total, VAT total, fiscal sign);
 - `document_lines`: the lines of both types in one table, with the confidence and source of every value;
 - `document_pages`: one row per page of an uploaded file: the keys of the original and the processed image, the recognised text, the OCR engine and the quality warnings; written by the worker;
 - `document_stage_results`: the result of each recognition stage (QR code, type, extracted fields, and what to keep on recognising again) for a run number;
@@ -475,7 +538,10 @@ Ten tables:
 - `document_audit`: the journal of changes;
 - `vat_rates`: the VAT rates and the dates they apply;
 - `categories`: the list of categories, shared by all users;
-- `refresh_tokens`: hashes of issued refresh tokens, with their owners and expiry times.
+- `refresh_tokens`: hashes of issued refresh tokens, with their owners and expiry times;
+- `telegram_links` and `telegram_link_codes`: the link between an account and Telegram, and the SHA-256 of a one-time code;
+- `telegram_updates` and `telegram_state`: the bot's handled updates (with the results of album files) and the long-polling offset;
+- `notifications_outbox`: the bot's replies and the summaries about documents, with the delivery status, the number of attempts and the time of the next one.
 
 The foreign keys from documents to users, from lines, pages and checks to documents, and from refresh tokens to users are `ON DELETE CASCADE`. So when a document is deleted, Postgres removes its lines in the same transaction, and the code only has to delete one row. Deleting a user takes their documents and tokens with them in the same way. `document_audit` has no foreign key to `documents` on purpose, so the journal outlives a deleted document. It belongs to a user (`owner_id`) and goes away with them.
 
@@ -553,15 +619,19 @@ The category list is filled by a migration: sixteen categories, enough for an or
 
 **Retries follow a table.** When the storage or the database fails, the document returns to the queue with a delay of 10, 20, 40, 80 and 160 seconds (plus or minus 20%), and after the sixth attempt it becomes a processing error whose text says what to press. Deleting a document is allowed in any status, including while it is processed.
 
-**Periodic tasks don't run twice.** Each one takes a PostgreSQL advisory lock for its transaction, so a second worker skips the run. Once a day expired refresh tokens and storage objects older than 24 hours that belong to no document (leftovers of interrupted uploads) are deleted.
+**Periodic tasks don't run twice.** Each one takes a PostgreSQL advisory lock for its transaction, so a second worker skips the run. Once a day expired refresh tokens and Telegram link codes, records of bot updates older than seven days and storage objects older than 24 hours that belong to no document (leftovers of interrupted uploads) are deleted.
 
 **A type chosen by a person is kept.** Without a recognised text the document has no type, so the person chooses it, and it is stored as chosen by the user. "Recognise again" clears the fields and edits but keeps that type, because a type the system got wrong once it would likely get wrong again.
+
+**The bot neither loses nor repeats.** The record that an update is handled, the offset and everything that follows from it (the link, the document, the reply) go in one transaction, and the offset in memory moves only after the commit: if the database fails, Telegram sends the message again. The messages of an album are gathered for two seconds, and until they are accepted the offset stays on the first of them, so after a restart Telegram gives the album again and the files already accepted are skipped.
+
+**A notification is a row in the database, not a call.** The pipeline never talks to Telegram: it writes the notification next to the status, and the sender in a worker takes rows in a short transaction (`FOR UPDATE SKIP LOCKED` plus a lease), sends outside it and records the result. Delivery is at least once: a crash between sending and recording repeats the message.
 
 **What isn't supported yet.** A return receipt looks like an ordinary one, so its amount would be added to the spending instead of subtracted: refunds aren't supported. Comparison with the QR code (`QR_MATCH`) and the PRD rule that a field in a failed check gets a confidence of 0.4 arrive with recognition: for manually entered documents every value has a confidence of 1.0, and the checks themselves show the warnings.
 
 ## Logs
 
-Every service writes JSON to stdout, one object per line, so logs can be searched by field. A line has `timestamp` (UTC, ISO 8601), `level`, `service`, `message` and, when they are known, `request_id`, `user_id`, `duration_ms` and a few more fields (`document_id`, `job_id`, `stage`, `external_service` and others) that later stages will use. The level is set by `LOG_LEVEL` in `.env`, `INFO` by default. Migrations write their logs in the same format.
+Every service (`api`, `worker`, `bot`) writes JSON to stdout, one object per line, so logs can be searched by field. A line has `timestamp` (UTC, ISO 8601), `level`, `service`, `message` and, when they are known, `request_id`, `user_id`, `duration_ms` and a few more fields (`document_id`, `job_id`, `stage`, `external_service` and others) that later stages will use. The level is set by `LOG_LEVEL` in `.env`, `INFO` by default. Migrations write their logs in the same format.
 
 Each HTTP request leaves exactly one line: the method, the path template (`/documents/{document_id}`, not the real address), the status and the duration. Requests that work with one document also carry its `document_id`. Addresses that match no route are logged as `<unmatched>`.
 
@@ -594,7 +664,7 @@ Two security checks are part of `./scripts/check.sh` (see below):
 There is no CI on GitHub: every check runs locally before each push to `main` and before merging a pull request into `main`:
 
 ```bash
-./scripts/check.sh            # lock files, ruff format, ruff check, mypy, pytest, pip-audit, gitleaks
+./scripts/check.sh            # lock files, ruff format, ruff check, mypy, pytest, failure tests, pip-audit, gitleaks
 ./scripts/check.sh --fast     # only ruff, mypy and pytest, for use while working
 ```
 
@@ -608,11 +678,11 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
-The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380, the test MinIO on 9002) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. The tests can be started from any directory. A full run takes about a minute.
+The tests take the database address and the Redis address from `pytest.ini` (the test database on port 5433, a separate Redis on 6380, the test MinIO on 9002) and never touch the main database. `JWT_SECRET` is generated at random on every run in `tests/conftest.py` and isn't stored anywhere. Before the first test, a session fixture runs `alembic upgrade head` against the test database, so you don't have to apply migrations by hand. The test database lives in memory and comes back empty every time its container is recreated; the fixture rebuilds the schema on the next run. The tests can be started from any directory. A full run takes about three minutes.
 
 Compose reads `.env` as a whole, so even to start only the test services it needs `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` to be set there.
 
-Almost all tests are integration tests: real HTTP requests through `TestClient` against real Postgres and Redis. A rule of a schema is checked through the endpoint that uses it, not by a separate unit test. There are only a few unit tests, for logic that can't be reached through the API (secret masking, the table of status transitions, picking the VAT rate on a date, parsing money, BINs and numbers in words). The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_document_checks.py`, `test_document_confirm.py`, `test_documents_registry.py`, `test_exports.py`, `test_vat_rates.py`, `test_system.py`) plus `test_amounts.py` and `test_words.py` (money, BIN, numbers in words), `test_config.py` and `test_logging.py`.
+Almost all tests are integration tests: real HTTP requests through `TestClient` against real Postgres and Redis. A rule of a schema is checked through the endpoint that uses it, not by a separate unit test. There are only a few unit tests, for logic that can't be reached through the API (secret masking, the table of status transitions, picking the VAT rate on a date, parsing money, BINs and numbers in words). The tests live in `tests/`, one file per resource (`test_auth.py`, `test_categories.py`, `test_documents.py`, `test_documents_patch.py`, `test_documents_delete.py`, `test_documents_stats.py`, `test_document_statuses.py`, `test_document_checks.py`, `test_document_confirm.py`, `test_documents_registry.py`, `test_exports.py`, `test_vat_rates.py`, `test_system.py`, `test_telegram_link.py`, `test_telegram_client.py`, `test_bot.py`, `test_bot_files.py`, `test_bot_albums.py`, `test_notifications.py`) plus `test_amounts.py` and `test_words.py` (money, BIN, numbers in words), `test_config.py` and `test_logging.py`.
 
 What's covered:
 
@@ -634,20 +704,32 @@ What's covered:
 - that sign-in runs exactly one argon2 check whether the password is right or the email is unknown (the hasher is replaced by a counting wrapper), and that both kinds of failure return identical responses;
 - that every protected endpoint returns 401 without a token, and that a token signed with a different key, without `sub`, with a non-numeric `sub` or expired is rejected;
 - that a user can't see someone else's document by id, in the list, in the journal or in the summary, and can't edit, unconfirm or delete it;
+- Telegram: the Bot API client against a replaced server, linking and unlinking, the bot's commands, accepting files and albums (including a restart in the middle of an album and a database failure), recording summaries, the retry schedule, cancellations, two senders at once;
 - configuration: the service refuses to start with a short `JWT_SECRET` and doesn't print it, and `.env.example` lists every variable of the spec and contains no secrets;
 - logs: the `X-Request-ID` header (kept, replaced when invalid), exactly one record per request with the path template, a 500 for an unhandled error in a sync and an async route with the details only in the log, the request id inside records written from an async route, and that passwords and tokens never reach the logs through the whole sign-in, refresh and sign-out flow.
+
+Browser tests of the interface live in `tests/e2e/` and run on Playwright: the real server is started in a thread on top of the test database and Redis, while luna6, OpenAI and Telegram are replaced. Install the browsers once with `playwright install chromium firefox` (the Playwright version is pinned to the browsers already cached in `~/Library/Caches/ms-playwright`). By default the tests run in Chromium; `E2E_BROWSERS=chromium,firefox pytest` runs both. If a browser is not installed, its tests are skipped. The browser time zone is deliberately set to New York to check that the screen shows Almaty time, and a security policy violation or a script error on the page fails the test. The other tests can be run on their own: `pytest tests --ignore=tests/e2e`.
+
+### Failure tests
+
+These tests start real `api`, `worker` and `bot` processes and "switch off" PostgreSQL, Redis, MinIO, luna6, OpenAI and Telegram one by one: small TCP proxies (`tests/failures/proxy.py`) stand between the processes and the services, and luna6, OpenAI and Telegram are replaced by fake HTTP servers. No container is stopped. A plain `pytest` skips these tests.
+
+```bash
+pytest -m failures                                          # only the tests with real processes
+pytest -m "failures or scenario" --scenario-report reports/failure-tests.md
+```
+
+The second command runs every failure scenario (including the ordinary tests marked `scenario`) and writes a table "scenario, what was checked, result, time" grouped by the sections of the specification, ready to paste into slides. The full `./scripts/check.sh` does this itself. It needs the same test services and Tesseract (without it some scenarios show as skipped).
 
 Before each test the tables and the cache are cleared. Before each test a user is also created automatically and their token is added to requests. Tests that need no such user are marked `@pytest.mark.no_auth`. Test order and repeated runs don't affect the results.
 
 ## Plans
 
-- A Telegram bot as a second way to send documents.
 - Remembering how you fix a category, so the same item gets it next time.
 - A mode that never sends documents to outside services (Tesseract and rules only).
 - Checking the QR parameters and the operators' domains against real receipts (the evaluation set of the specification).
 - Measuring the upload of 20 files of 10 MB against a real MinIO: `scripts/bench_upload.py --confirm` (the server's own work takes about 0.8 s, writing to storage is added on top).
-- A web interface.
-- Rate limiting for sign-in attempts.
+- A dark theme for the interface.
 
 ## License
 

@@ -1,8 +1,8 @@
 """Числа прописью на русском и казахском (PRD §6.9, проверка WORDS_MATCH).
 
-parse_words превращает «Сто двадцать тысяч тенге 00 тиын» в Decimal('120000.00'), а
-«двадцать пять» (количество без валюты) в Decimal(25). Разбор строгий: незнакомое слово
-или нарушенный порядок слов («сто сто», «двенадцать пять») даёт WordsParseError, чтобы
+parse_words превращает «Сто двадцать тысяч тенге 00 тиын» в Decimal('120000.00'),
+«двадцать пять» (количество без валюты) в Decimal(25), а «девяносто две целых пять
+десятых» в Decimal('92.5'). Разбор строгий: незнакомое слово или нарушенный порядок слов («сто сто», «двенадцать пять») даёт WordsParseError, чтобы
 шум распознавания не превратился в правдоподобную сумму. Проверка WORDS_MATCH тогда
 получает понятный результат «Не удалось разобрать сумму прописью».
 
@@ -176,7 +176,26 @@ def _vocabulary() -> dict[str, _Term]:
 
 _VOCABULARY = _vocabulary()
 _TENGE_WORDS = {_fold(word) for word in ("тенге", "теңге")}
-_TIYN_WORDS = {_fold(word) for word in ("тиын", "тиына", "тиындар", "тиынов")}
+_TIYN_WORDS = {
+    _fold(word)
+    for word in ("тиын", "тиына", "тиындар", "тиынов", "тыйын", "тыйына", "тыйынов")
+}
+
+# Дробное количество: «девяносто две целых пять десятых», «тоқсан екі бүтін оннан бес».
+_WHOLE_WORDS = {_fold(word) for word in ("целая", "целых", "бүтін")}
+# Русский знаменатель стоит после числителя, казахский перед ним. Значение: знаков после точки.
+_DENOMINATORS_AFTER = {
+    _fold(word): digits
+    for words, digits in (
+        ("десятая десятых", 1),
+        ("сотая сотых", 2),
+        ("тысячная тысячных", 3),
+    )
+    for word in words.split()
+}
+_DENOMINATORS_BEFORE = {
+    _fold(word): digits for word, digits in (("оннан", 1), ("жүзден", 2), ("мыңнан", 3))
+}
 
 
 def _words_to_int(tokens: list[str]) -> int:
@@ -232,6 +251,34 @@ def _words_to_int(tokens: list[str]) -> int:
     return total + group
 
 
+def _quantity(tokens: list[str]) -> Decimal:
+    """Количество без валюты: целое или с дробью через «целых» («бүтін»)."""
+    whole_at = [i for i, token in enumerate(tokens) if token in _WHOLE_WORDS]
+    if not whole_at:
+        return Decimal(_words_to_int(tokens))
+    if len(whole_at) != 1:
+        raise WordsParseError("слово «целых» должно быть одно")
+
+    whole, rest = tokens[: whole_at[0]], tokens[whole_at[0] + 1 :]
+    if not whole:
+        raise WordsParseError("перед словом «целых» нет числа")
+
+    if rest and rest[0] in _DENOMINATORS_BEFORE:
+        digits, numerator = _DENOMINATORS_BEFORE[rest[0]], rest[1:]
+    elif rest and rest[-1] in _DENOMINATORS_AFTER:
+        digits, numerator = _DENOMINATORS_AFTER[rest[-1]], rest[:-1]
+    else:
+        raise WordsParseError("после «целых» ожидается дробь: «пять десятых»")
+
+    if not numerator:
+        raise WordsParseError("у дроби нет числителя")
+    value = _words_to_int(numerator)
+    if value >= 10**digits:
+        raise WordsParseError("числитель дроби не меньше знаменателя")
+
+    return Decimal(_words_to_int(whole)) + Decimal(value).scaleb(-digits)
+
+
 def _tiyn(tokens: list[str]) -> int:
     """Тиыны: «00», «5» цифрами или слова («пятьдесят»)."""
     if not tokens:
@@ -248,7 +295,7 @@ def _tiyn(tokens: list[str]) -> int:
 
 def parse_words(text: str) -> Decimal:
     """Число или сумма прописью. С валютой («тенге», «теңге») это сумма с двумя знаками,
-    тиыны необязательны. Без валюты это целое число, например количество."""
+    тиыны необязательны. Без валюты это количество: целое или с дробью через «целых»."""
     tokens = _TOKEN.findall(_fold(text))
 
     if not tokens:
@@ -260,7 +307,7 @@ def parse_words(text: str) -> Decimal:
     if not tenge_at:
         if has_tiyn_word:
             raise WordsParseError("тиыны указаны без тенге")
-        return Decimal(_words_to_int(tokens))
+        return _quantity(tokens)
 
     if len(tenge_at) != 1:
         raise WordsParseError("слово «тенге» должно быть одно")

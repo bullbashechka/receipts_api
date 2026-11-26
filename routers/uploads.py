@@ -33,6 +33,10 @@ RETRY_AFTER_SECONDS = 30
     responses={
         401: {"description": "пользователь не найден"},
         422: {"description": "нет файлов или их больше 20"},
+        429: {
+            "description": "все файлы отклонены по лимиту; тело то же, что у 202, "
+            "заголовок Retry-After"
+        },
         503: {
             "description": "хранилище недоступно, ни один файл не принят; "
             "тело то же, что у 202, заголовок Retry-After"
@@ -93,10 +97,22 @@ def upload_documents(
     body = [UploadResultOut(**asdict(result)) for result in results]
 
     if storage_failed and all(item.result == "rejected" for item in body):
-        return JSONResponse(  # type: ignore[return-value]
-            status_code=503,
-            content=[item.model_dump() for item in body],
-            headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
-        )
+        return _refused(503, body, RETRY_AFTER_SECONDS)
+
+    waits = [item.retry_after for item in body if item.retry_after is not None]
+    if len(waits) == len(body):
+        return _refused(429, body, max(waits))
 
     return body
+
+
+def _refused(
+    status_code: int, body: list[UploadResultOut], retry_after: int
+) -> list[UploadResultOut]:
+    """Не принят ни один файл по общей причине: код ответа говорит о ней, а тело остаётся
+    списком результатов по файлам."""
+    return JSONResponse(  # type: ignore[return-value]
+        status_code=status_code,
+        content=[item.model_dump() for item in body],
+        headers={"Retry-After": str(retry_after)},
+    )

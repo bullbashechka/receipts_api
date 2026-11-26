@@ -3,7 +3,7 @@
 # CI на GitHub нет. Хук .githooks/pre-push вызывает этот скрипт сам при пуше в main.
 #
 #   ./scripts/check.sh            все проверки
-#   ./scripts/check.sh --fast     без lock-файлов, pip-audit и gitleaks (только код и тесты)
+#   ./scripts/check.sh --fast     без lock-файлов, тестов отказов, pip-audit и gitleaks
 #
 # Нужны Docker (test_db, test_redis, lock.sh, audit.sh) и gitleaks (brew install gitleaks).
 set -euo pipefail
@@ -48,6 +48,9 @@ fi
 pytest -q
 
 if ! $fast; then
+  step "Тесты отказов (таблица в reports/failure-tests.md)"
+  pytest -q -m "failures or scenario" --scenario-report reports/failure-tests.md
+
   step "pip-audit"
   ./scripts/audit.sh
 

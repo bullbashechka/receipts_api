@@ -69,6 +69,16 @@ def test_a_page_is_sent_as_a_chat_completion_with_the_image_inline():
     )
 
 
+def test_the_request_leaves_the_temperature_to_the_model():
+    # gpt-6-luna отвечает 400 на любую температуру, кроме своей по умолчанию, и тогда все
+    # страницы молча уходили бы в Tesseract.
+    server = Server(text_answer("x"))
+
+    client_for(server).recognize(PNG)
+
+    assert "temperature" not in json.loads(server.requests[0].content)
+
+
 def test_an_address_that_already_names_the_endpoint_is_used_as_is():
     server = Server(text_answer("x"))
 

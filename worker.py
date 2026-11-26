@@ -30,6 +30,7 @@ import redis
 from botocore.exceptions import ClientError
 
 import maintenance
+import notifications
 import pipeline
 from config import LOG_LEVEL, WORKER_CONCURRENCY
 from db import (
@@ -37,11 +38,21 @@ from db import (
     RecognizedDocument,
     claim_document,
     finish_processing,
+    lock_user_recognition_results,
     release_for_retry,
     save_audit,
+    save_result_notification,
     touch_documents,
 )
-from deps import job_queue, llm_client, luna6_client, parse_cache, pool, storage
+from deps import (
+    job_queue,
+    llm_client,
+    luna6_client,
+    parse_cache,
+    pool,
+    storage,
+    wait_for_schema,
+)
 from jobs import Job
 from logging_setup import (
     bind_log_context,
@@ -49,7 +60,7 @@ from logging_setup import (
     setup_logging,
     start_log_context,
 )
-from review import recheck_after_recognition
+from review import recheck_after_recognition, recheck_dependents
 from storage import ObjectNotFoundError, StorageUnavailableError, document_prefix
 from tesseract import TesseractUnavailableError
 
@@ -112,6 +123,7 @@ def _finish(
     document_id, user_id = claimed.id, claimed.user_id
 
     with pool.connection() as conn:
+        lock_user_recognition_results(conn, user_id)
         written = finish_processing(
             conn,
             document_id,
@@ -121,32 +133,40 @@ def _finish(
             recognized=recognized,
         )
 
-        if written and failure:
-            save_audit(
-                conn=conn,
-                owner_id=user_id,
-                action="processing_failed",
-                document_id=document_id,
-                actor="system",
-                details={"reason": failure},
-            )
-        elif written:
-            save_audit(
-                conn=conn,
-                owner_id=user_id,
-                action="recognized",
-                document_id=document_id,
-                actor="system",
-                details={**(details or {}), "run_number": claimed.run_number},
-            )
-            # Выбранный человеком тип сохраняется: у документа с типом проверки считаются.
-            recheck_after_recognition(
-                conn=conn, document_id=document_id, user_id=user_id
-            )
-        else:
+        if not written:
             exists = conn.execute(
                 "SELECT 1 FROM documents WHERE id = %s", (document_id,)
             ).fetchone()
+        else:
+            if failure:
+                save_audit(
+                    conn=conn,
+                    owner_id=user_id,
+                    action="processing_failed",
+                    document_id=document_id,
+                    actor="system",
+                    details={"reason": failure},
+                )
+            else:
+                save_audit(
+                    conn=conn,
+                    owner_id=user_id,
+                    action="recognized",
+                    document_id=document_id,
+                    actor="system",
+                    details={**(details or {}), "run_number": claimed.run_number},
+                )
+                # Выбранный человеком тип сохраняется: у документа с типом проверки
+                # считаются.
+                recheck_after_recognition(
+                    conn=conn, document_id=document_id, user_id=user_id
+                )
+                # Более поздняя копия могла закончить раньше и не найти этот документ.
+                recheck_dependents(conn=conn, document_id=document_id, user_id=user_id)
+            # Уведомление появляется в той же транзакции, что и новый статус.
+            save_result_notification(
+                conn, document_id, "failed" if failure else "recognized"
+            )
 
     if written:
         logger.info(
@@ -299,7 +319,7 @@ class Worker:
         """Перестаёт брать задания; текущие дорабатываются (до STOP_TIMEOUT)."""
         self._stopping.set()
 
-    def _every(self, interval: float, action: Callable[[], None], what: str) -> None:
+    def _every(self, interval: float, action: Callable[[], object], what: str) -> None:
         while not self._stopping.wait(interval):
             try:
                 action()
@@ -316,6 +336,8 @@ class Worker:
         while True:
             try:
                 maintenance.delete_expired_tokens()
+                maintenance.delete_expired_link_codes()
+                maintenance.delete_old_telegram_updates()
                 maintenance.delete_orphan_objects()
             except (
                 redis.RedisError,
@@ -354,6 +376,15 @@ class Worker:
                     maintenance.REQUEUE_INTERVAL,
                     maintenance.requeue_stale,
                     "возврат зависших документов",
+                ),
+                daemon=True,
+            ),
+            threading.Thread(
+                target=self._every,
+                args=(
+                    notifications.SEND_INTERVAL,
+                    notifications.send_due,
+                    "отправка уведомлений",
                 ),
                 daemon=True,
             ),
@@ -416,29 +447,10 @@ def _log_failure(future: "Future[None]") -> None:
         logger.error("необработанная ошибка задания", exc_info=error)
 
 
-def wait_for_schema(timeout: float = 120.0) -> None:
-    """Миграции выполняет api при запуске: worker ждёт, пока появится нужная таблица."""
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            with pool.connection() as conn:
-                ready = conn.execute(
-                    "SELECT 1 FROM information_schema.tables "
-                    "WHERE table_name = 'document_stage_results'"
-                ).fetchone()
-            if ready is not None:
-                return
-        except psycopg.OperationalError:
-            pass
-        if time.monotonic() > deadline:
-            raise RuntimeError("схема базы не готова: миграции не выполнены")
-        time.sleep(2.0)
-
-
 def main() -> int:
     setup_logging(service="worker", level=LOG_LEVEL)
     # Потоки заданий и служебные потоки берут соединения из общего пула.
-    pool.resize(min_size=1, max_size=WORKER_CONCURRENCY + 6)
+    pool.resize(min_size=1, max_size=WORKER_CONCURRENCY + 7)
     pool.open(wait=True, timeout=60)
     wait_for_schema()
 

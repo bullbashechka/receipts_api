@@ -1,10 +1,12 @@
+import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 import psycopg
 from argon2.exceptions import InvalidHashError, VerificationError
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
+import limits
 from config import ACCESS_TOKEN_LIFETIME, REFRESH_TOKEN_LIFETIME
 from db import (
     get_user_by_email,
@@ -36,9 +38,14 @@ def me(user_id: Annotated[int, Depends(get_current_user_id)]) -> UserOut:
 @router.post(
     "/auth/register",
     status_code=201,
-    responses={409: {"description": "пользователь с такой почтой уже существует"}},
+    responses={
+        409: {"description": "пользователь с такой почтой уже существует"},
+        429: {"description": "слишком много регистраций с одного адреса"},
+    },
 )
-def create_user(user: UserRegister) -> UserOut:
+def create_user(user: UserRegister, request: Request) -> UserOut:
+    # До хэширования: лимит защищает и от нагрузки argon2.
+    limits.take(limits.REGISTER_IP, limits.client_ip(request))
     password_hash = hasher.hash(user.password)
     with pool.connection() as conn:
         try:
@@ -81,9 +88,34 @@ def _create_and_save_token_pair(
 @router.post(
     "/auth/login",
     status_code=200,
-    responses={401: {"description": "неверный email или пароль"}},
+    responses={
+        401: {"description": "неверный email или пароль"},
+        429: {"description": "слишком много попыток входа"},
+    },
 )
-def login_user(user: UserLogin) -> dict[str, str]:
+def login_user(user: UserLogin, request: Request) -> dict[str, str]:
+    address = limits.client_ip(request)
+    # Email уже в нижнем регистре; в ключе только его хэш.
+    pair = f"{address}:{hashlib.sha256(user.email.encode()).hexdigest()}"
+
+    # Место в лимите пары берётся заранее и возвращается, если это не неудачная попытка:
+    # успешный вход его не тратит, а пачка одновременных запросов не проскочит мимо.
+    limits.take(limits.LOGIN_PAIR, pair)
+    wrong_password = False
+    try:
+        limits.take(limits.LOGIN_IP, address)
+        auth = _check_credentials_and_issue(user)
+        if auth is None:
+            wrong_password = True
+            raise HTTPException(status_code=401, detail="неверный email или пароль")
+        return auth
+    finally:
+        if not wrong_password:
+            limits.release(limits.LOGIN_PAIR, pair)
+
+
+def _check_credentials_and_issue(user: UserLogin) -> dict[str, str] | None:
+    """Новая пара токенов или None, если email или пароль неверны."""
     with pool.connection() as conn:
         try:
             fetched_user = get_user_by_email(conn=conn, email=user.email)
@@ -103,12 +135,10 @@ def login_user(user: UserLogin) -> dict[str, str]:
         password_is_valid = True
 
     if fetched_user is None or not password_is_valid:
-        raise HTTPException(status_code=401, detail="неверный email или пароль")
+        return None
 
     with pool.connection() as conn:
-        auth = _create_and_save_token_pair(conn=conn, user_id=fetched_user.id)
-
-    return auth
+        return _create_and_save_token_pair(conn=conn, user_id=fetched_user.id)
 
 
 @router.post(

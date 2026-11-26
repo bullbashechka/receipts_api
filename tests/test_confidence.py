@@ -51,6 +51,32 @@ def test_an_amount_that_is_not_in_the_text_is_doubtful(value, text):
     assert score(value, "money", pages(text)) == 0.6
 
 
+# luna6 пишет таблицу по ячейке на строку: перенос строки разделяет числа, а не разряды.
+TABLE_BY_CELLS = (
+    "шт\n3\n3\n468 000,00\n1 404 000,00\n150 428,57\nИтого\n6\n1 741 500,00"
+)
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        ("money", "468000.00"),
+        ("money", "1404000.00"),
+        ("money", "150428.57"),
+        ("money", "1741500.00"),
+        ("quantity", "6"),
+        ("quantity", "3"),
+    ],
+    ids=["price", "amount", "vat", "total", "total quantity", "quantity"],
+)
+def test_numbers_on_separate_lines_are_not_glued_together(kind, value):
+    assert score(value, kind, pages(TABLE_BY_CELLS)) == 0.95
+
+
+def test_spans_of_amounts_on_separate_lines_cover_each_cell():
+    assert fragments("money", "1404000.00", TABLE_BY_CELLS) == ["1 404 000,00"]
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -73,6 +99,33 @@ def test_a_moment_with_a_time_that_is_not_in_the_text_is_doubtful():
 )
 def test_a_date_is_found_in_the_usual_formats(text):
     assert score("2025-12-15", "date", pages(text)) == 0.95
+
+
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        ("2025-12-12", "По доверенности № 75 от «12» декабря 20 25 года выданной"),
+        ("2026-11-03", "от «03» ноября 2026 года"),
+        ("2026-11-03", "3 Ноября 2026"),
+        ("2026-11-19", "от «19» ноября 26 года"),
+    ],
+    ids=["form-with-split-year", "quoted-day", "plain", "short-year"],
+)
+def test_a_date_with_the_month_in_words_is_found(value, text):
+    assert score(value, "date", pages(text)) == 0.95
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "от «13» декабря 20 25 года",
+        "от «12» ноября 20 25 года",
+        "от «12» декабря 20 24",
+    ],
+    ids=["other-day", "other-month", "other-year"],
+)
+def test_a_date_in_words_with_other_values_is_doubtful(text):
+    assert score("2025-12-12", "date", pages(text)) == 0.6
 
 
 def test_a_date_that_is_not_in_the_text_is_doubtful():
@@ -187,3 +240,44 @@ def test_header_fields_have_a_kind(doc_type, code, kind):
 )
 def test_line_fields_have_a_kind(doc_type, code, kind):
     assert cf.line_kind(doc_type, code) == kind
+
+
+# --- где значение лежит в тексте (подсветка во вкладке «Текст OCR») ---
+
+
+def fragments(kind, value, text):
+    return [text[start:end] for start, end in cf.find_spans(kind, value, text)]
+
+
+def test_spans_of_an_amount_point_into_the_original_text_across_digit_gaps():
+    text = "ИТОГО 1 050,00 тг\nНДС 144,83"
+
+    assert fragments("money", "1050.00", text) == ["1 050,00"]
+
+
+def test_spans_of_a_moment_cover_its_date_and_its_time():
+    text = "Дата 14.11.2026 18:32:15"
+
+    found = fragments("datetime", "2026-11-14T18:32:00+05:00", text)
+
+    assert sorted(found) == ["14.11.2026", "18:32"]
+
+
+def test_spans_of_a_name_ignore_spacing_and_case():
+    text = "ТОО  «ӘЛЕМ\n  МАРКЕТ»\nБИН 180940012345"
+
+    assert fragments("text", "ТОО «Әлем Маркет»", text) == ["ТОО  «ӘЛЕМ\n  МАРКЕТ»"]
+
+
+def test_spans_are_empty_for_a_value_that_is_not_in_the_text():
+    assert cf.find_spans("money", "999.00", "ИТОГО 100,00") == []
+
+
+def test_spans_are_counted_in_the_text_without_handwriting_marks():
+    # Вкладка «Текст OCR» показывает текст без меток ⟦⟧, позиции даются в нём.
+    text = "Номер ⟦45⟧"
+    plain = text.replace("⟦", "").replace("⟧", "")
+
+    ((start, end),) = cf.find_spans("number", "45", text)
+
+    assert plain[start:end] == "45"
