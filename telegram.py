@@ -176,11 +176,12 @@ class TelegramClient:
         actions: Sequence[tuple[str, str]] = (),
         retry: bool = True,
         deadline: Deadline | None = None,
-    ) -> None:
+    ) -> int | None:
         """Отправляет сообщение с разметкой HTML (значения в `text` уже экранированы).
         Ссылка идёт кнопкой или текстом; отклонённую кнопку заменяет ссылка в тексте.
         `actions` это кнопки-действия (текст, callback_data) первым рядом: адрес им не нужен,
-        поэтому они остаются и тогда, когда ссылка идёт текстом."""
+        поэтому они остаются и тогда, когда ссылка идёт текстом. Возвращает номер сообщения в
+        чате (на него потом можно ответить)."""
         body: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
@@ -198,12 +199,14 @@ class TelegramClient:
             else {}
         )
 
-        def send(payload: dict[str, Any]) -> None:
-            self._guarded(
+        def send(payload: dict[str, Any]) -> int | None:
+            result = self._guarded(
                 lambda: self._post("sendMessage", payload),
                 retry=retry,
                 deadline=deadline,
             )
+            message_id = result.get("message_id") if isinstance(result, dict) else None
+            return message_id if isinstance(message_id, int) else None
 
         rows: list[list[dict[str, str]]] = []
         if actions:
@@ -214,14 +217,13 @@ class TelegramClient:
             with_link_in_text |= {"reply_markup": {"inline_keyboard": rows}}
 
         if link is None or not link_as_button:
-            send(with_link_in_text)
-            return
+            return send(with_link_in_text)
 
         button = {
             "inline_keyboard": [*rows, [{"text": OPEN_IN_APP, "url": link}]],
         }
         try:
-            send(body | {"reply_markup": button})
+            return send(body | {"reply_markup": button})
         except TelegramError as error:
             if not error.is_button_rejected:
                 raise
@@ -229,7 +231,7 @@ class TelegramClient:
                 "Telegram не принял кнопку, ссылка отправлена текстом",
                 extra={"external_service": "telegram", "stage": "send"},
             )
-            send(with_link_in_text)
+            return send(with_link_in_text)
 
     def answer_callback(self, callback_id: str, text: str | None = None) -> None:
         """Ответ на нажатие кнопки: без него у человека крутятся часики на кнопке. Без

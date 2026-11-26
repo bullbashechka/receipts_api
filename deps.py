@@ -124,15 +124,16 @@ storage = Storage(
 
 
 def wait_for_schema(timeout: float = 120.0) -> None:
-    """Миграции выполняет api при запуске: worker и bot ждут, пока появится таблица из
-    последней миграции."""
+    """Миграции выполняет api при запуске: worker и bot ждут, пока появится колонка из
+    последней миграции (notifications_outbox.sent_message_id)."""
     deadline = time.monotonic() + timeout
     while True:
         try:
             with pool.connection() as conn:
                 ready = conn.execute(
-                    "SELECT 1 FROM information_schema.tables "
-                    "WHERE table_name = 'document_sheets'"
+                    "SELECT 1 FROM information_schema.columns "
+                    "WHERE table_name = 'notifications_outbox' "
+                    "AND column_name = 'sent_message_id'"
                 ).fetchone()
             if ready is not None:
                 return

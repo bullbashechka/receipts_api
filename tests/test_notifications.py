@@ -674,10 +674,15 @@ def test_the_summary_of_a_sheet_waits_until_its_document_is_reported(
 
     first, second = fake_telegram.sent
     assert "Номер: 0098" in first.text
-    assert f"второй лист документа № {invoice}" in second.text
+    # Накладная названа так, как на бумаге, а не внутренним номером записи.
+    assert "второй лист накладной № 0098 от 15.12.2025" in second.text
+    assert "ТОО Digital Steppe Systems" in second.text
+    assert f"№ {invoice} " not in second.text
     assert second.actions == [
-        (f"Присоединить к № {invoice}", f"attach:{sheet}:{invoice}")
+        ("Присоединить к накладной № 0098", f"attach:{sheet}:{invoice}")
     ]
+    # Вопрос приходит ответом на сводку накладной: в Telegram над ним её цитата.
+    assert second.reply_to == 1001
     # Ожидание попыток не тратит: на счету только сама отправка.
     assert sheet_row(sql, sheet)[:2] == ("sent", 1)
 

@@ -52,7 +52,9 @@ def test_pressing_the_button_attaches_the_sheet(
     body = client.get(f"/documents/{invoice}").json()
     assert body["status"] == "uploaded"
     (reply,) = fake_telegram.sent
-    assert reply.text == telegram_texts.sheet_attached(invoice)
+    assert reply.text == (
+        "Лист присоединён к накладной № 0098. Распознаю заново и пришлю итог."
+    )
     assert reply.reply_to == 1001
     assert fake_telegram.answered == [("cb1", None)]
 

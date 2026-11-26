@@ -38,6 +38,7 @@ from db import (
     TelegramLink,
     fetch_album_results,
     fetch_bot_offset,
+    fetch_document,
     fetch_documents,
     fetch_telegram_link_by_telegram_id,
     get_user_by_id,
@@ -640,6 +641,8 @@ class Bot:
         sheet_id, target_id = parsed
         bind_log_context(user_id=link.user_id, document_id=sheet_id)
 
+        # Название берётся до присоединения: после него поля документа распознаются заново.
+        target = fetch_document(chat.conn, target_id, link.user_id)
         try:
             # Точка сохранения: отказ не должен ломать транзакцию обновления.
             with chat.conn.transaction():
@@ -657,7 +660,7 @@ class Bot:
                     link.user_id, sheet_id, target_id
                 ),
             )
-            chat.reply(telegram_texts.sheet_attached(target_id), user_id=link.user_id)
+            chat.reply(telegram_texts.sheet_attached(target), user_id=link.user_id)
 
     def _answer_press(self, callback_id: str) -> None:
         """Гасит часики на кнопке. Не вышло: кнопка сама погаснет через несколько секунд."""

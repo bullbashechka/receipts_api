@@ -201,7 +201,8 @@ def _summary_of(item: Notification) -> Outgoing | _Wait | None:
                 link.chat_id,
                 telegram_texts.sheet_message(document, target),
                 telegram_texts.document_url(target.id),
-                actions=(telegram_texts.attach_button(document.id, target.id),),
+                actions=(telegram_texts.attach_button(document.id, target),),
+                reply_to=sheet_of.summary_message_id,
             )
 
     return Outgoing(
@@ -220,7 +221,7 @@ def _attempt(
 ) -> None:
     """Одна отправка (с `retry` это три попытки подряд) и запись её итога."""
     try:
-        deps.telegram_client.send_message(
+        message_id = deps.telegram_client.send_message(
             outgoing.chat_id,
             outgoing.text,
             reply_to=outgoing.reply_to,
@@ -243,7 +244,7 @@ def _attempt(
         _postpone(item, delay, _describe(error), count_attempt=True)
     else:
         with pool.connection() as conn:
-            mark_notification_sent(conn, item.id)
+            mark_notification_sent(conn, item.id, message_id)
             _log_delivery(conn, item, "sent")
 
 

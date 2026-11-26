@@ -468,6 +468,8 @@ class SheetTarget:
     status: str
     # У документа есть неотправленная сводка: лист сообщается после неё.
     summary_pending: bool
+    # Сообщение со сводкой документа в чате: вопрос о листе приходит ответом на него.
+    summary_message_id: int | None = None
 
 
 def fetch_sheet_target(
@@ -483,13 +485,21 @@ def fetch_sheet_target(
             """
             SELECT EXISTS (
                 SELECT 1 FROM notifications_outbox
-                WHERE document_id = %s AND kind <> 'reply' AND status = 'pending'
-            ) AS pending
+                WHERE document_id = %(id)s AND kind <> 'reply' AND status = 'pending'
+            ) AS pending,
+            (
+                SELECT sent_message_id FROM notifications_outbox
+                WHERE document_id = %(id)s AND kind <> 'reply' AND status = 'sent'
+                ORDER BY finished_at DESC, id DESC
+                LIMIT 1
+            ) AS message_id
             """,
-            (target_id,),
+            {"id": target_id},
         )
         row = cur.fetchone()
-    return SheetTarget(target_id, status, bool(row and row["pending"]))
+    if row is None:
+        return SheetTarget(target_id, status, False)
+    return SheetTarget(target_id, status, bool(row["pending"]), row["message_id"])
 
 
 # --- листы документа: файлы присоединённых документов, следующие страницы ---
@@ -2178,17 +2188,20 @@ def fetch_notification(
     return None if row is None else Notification(*row)
 
 
-def mark_notification_sent(conn: psycopg.Connection, notification_id: int) -> None:
+def mark_notification_sent(
+    conn: psycopg.Connection, notification_id: int, message_id: int | None = None
+) -> None:
     """Сообщение ушло. Записывается и тогда, когда его тем временем отменили: в чат оно
-    уже доставлено."""
+    уже доставлено. message_id это номер сообщения в чате: на сводку документа отвечает
+    вопрос о его втором листе."""
     conn.execute(
         """
         UPDATE notifications_outbox
         SET status = 'sent', attempts = attempts + 1, finished_at = now(),
-            last_error = NULL
+            last_error = NULL, sent_message_id = %s
         WHERE id = %s
         """,
-        (notification_id,),
+        (message_id, notification_id),
     )
 
 

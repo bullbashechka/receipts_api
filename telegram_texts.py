@@ -317,29 +317,49 @@ def _value(value: object | None) -> str:
     return EMPTY if value in (None, "") else html.escape(str(value), quote=False)
 
 
+# Как документ называется в вопросе о листе: родительный («лист накладной») и дательный
+# («присоединить к накладной») падежи.
+_GENITIVE = {"z2": "накладной", "receipt": "чека"}
+_DATIVE = {"z2": "накладной", "receipt": "чеку"}
+
+
+def _named(document: DocumentOut, cases: Mapping[str, str], fallback: str) -> str:
+    """«накладной № 0098»: так, как документ подписан на бумаге. Внутренний номер записи
+    человеку ничего не говорит, поэтому без номера на бумаге документ называется по дате, а
+    без даты просто «накладной»."""
+    word = cases.get(document.type, fallback)
+    registry = document.registry
+    if registry.doc_number:
+        return f"{word} № {_value(registry.doc_number)}"
+    if registry.doc_date:
+        return f"{word} от {format_date(registry.doc_date)}"
+    return word
+
+
 def sheet_message(sheet: DocumentOut, target: DocumentOut) -> str:
-    """Сводка листа без шапки: похоже, это продолжение документа target."""
-    title = f"{type_name(target.type)} № {_value(target.registry.doc_number)}"
-    if target.registry.doc_date:
+    """Сводка листа без шапки: похоже, это продолжение документа target. Приходит ответом
+    на сводку target, поэтому над вопросом видна его цитата."""
+    title = _named(target, _GENITIVE, "документа")
+    if target.registry.doc_number and target.registry.doc_date:
         title += f" от {format_date(target.registry.doc_date)}"
+    if target.registry.counterparty_name:
+        title += f" ({_value(target.registry.counterparty_name)})"
     return (
-        f"<b>Второй лист?</b>\n"
-        f"Похоже, это второй лист документа № {target.id} ({title}): на нём нет номера, "
-        "даты и суммы.\n"
-        f"Присоединить его к документу № {target.id}? Документ распознается заново "
-        "вместе с этим листом."
+        "<b>Второй лист?</b>\n"
+        f"Похоже, это второй лист {title}: на нём нет номера, даты и суммы.\n"
+        "Присоединить его? Документ распознается заново вместе с этим листом."
     )
 
 
-def attach_button(sheet_id: int, target_id: int) -> tuple[str, str]:
+def attach_button(sheet_id: int, target: DocumentOut) -> tuple[str, str]:
     """Кнопка-действие «Присоединить»: текст и callback_data (не длиннее 64 байт)."""
-    return f"Присоединить к № {target_id}", f"attach:{sheet_id}:{target_id}"
+    label = _named(target, _DATIVE, "документу")
+    return f"Присоединить к {html.unescape(label)}", f"attach:{sheet_id}:{target.id}"
 
 
-def sheet_attached(target_id: int) -> str:
-    return (
-        f"Лист присоединён к документу № {target_id}. Распознаю заново и пришлю итог."
-    )
+def sheet_attached(target: DocumentOut | None) -> str:
+    named = _named(target, _DATIVE, "документу") if target else "документу"
+    return f"Лист присоединён к {named}. Распознаю заново и пришлю итог."
 
 
 def type_name(document_type: str) -> str:
