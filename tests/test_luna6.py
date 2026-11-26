@@ -93,6 +93,12 @@ def test_the_instruction_asks_for_handwriting_marks():
     assert "⟦" in INSTRUCTION and "⟧" in INSTRUCTION
 
 
+def test_the_instruction_asks_for_table_cells_separated_by_a_bar():
+    # Без разделителя строка «Итого 87 79 550,00» неоднозначна: пробел разделяет и ячейки,
+    # и разряды числа, и модель разбора брала 79 вместо 87.
+    assert "« | »" in INSTRUCTION
+
+
 def test_two_503_and_a_success_are_one_recognition():
     server = Server(httpx.Response(503), httpx.Response(503), text_answer("ok"))
 
