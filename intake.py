@@ -182,9 +182,16 @@ def inspect_file(content: bytes) -> _Inspected:
 def _find_duplicate(
     conn: psycopg.Connection, user_id: int, sha256: str
 ) -> tuple[int, str] | None:
+    """Документ с этим файлом: свой исходный или присоединённый лист."""
     row = conn.execute(
-        "SELECT id, status FROM documents WHERE user_id = %s AND sha256 = %s",
-        (user_id, sha256),
+        """
+        SELECT id, status FROM documents WHERE user_id = %s AND sha256 = %s
+        UNION ALL
+        SELECT d.id, d.status FROM document_sheets s JOIN documents d ON d.id = s.document_id
+        WHERE s.user_id = %s AND s.sha256 = %s
+        LIMIT 1
+        """,
+        (user_id, sha256, user_id, sha256),
     ).fetchone()
     return None if row is None else (row[0], row[1])
 

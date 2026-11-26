@@ -242,6 +242,8 @@ class DocumentOut(BaseModel):
     lines: list[LineOut]
     checks: list[CheckOut] = Field(default_factory=list)
     pages: list[PageOut] = Field(default_factory=list)
+    # Лист без шапки похож на продолжение этого документа: его можно присоединить к нему.
+    continuation_of: int | None = None
 
     @computed_field
     @property
@@ -333,6 +335,15 @@ class DocumentPatch(BaseModel):
     version: int = Field(ge=1)
     fields: dict[str, Any] | None = None
     lines: list[dict[str, Any]] | None = Field(default=None, max_length=500)
+
+
+class AttachIn(BaseModel):
+    """Присоединить документ как следующие страницы документа target_id."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    version: int = Field(ge=1)
+    target_id: int
 
 
 class DocumentState(BaseModel):

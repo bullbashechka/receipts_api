@@ -243,6 +243,7 @@ def storage_down(monkeypatch) -> list[str]:
 
     monkeypatch.setattr(storage, "put", fail)
     monkeypatch.setattr(storage, "get", fail)
+    monkeypatch.setattr(storage, "copy", fail)
     return attempts
 
 

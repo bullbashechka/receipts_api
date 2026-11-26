@@ -63,6 +63,16 @@ def original_key(user_id: int, document_id: int, extension: str) -> str:
     return f"{document_prefix(user_id, document_id)}original.{extension}"
 
 
+def sheet_key(
+    user_id: int, document_id: int, from_document_id: int, extension: str
+) -> str:
+    """Файл присоединённого листа (sheets/<номер присоединённого документа>.<расширение>):
+    под префиксом документа, как и все его объекты."""
+    return (
+        f"{document_prefix(user_id, document_id)}sheets/{from_document_id}.{extension}"
+    )
+
+
 def page_key(
     user_id: int, document_id: int, number: int, original: bool = False
 ) -> str:
@@ -177,6 +187,23 @@ class Storage:
         except ClientError as error:
             if error.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
                 raise ObjectNotFoundError(key) from None
+            raise
+
+    def copy(self, source: str, target: str) -> None:
+        """Копия объекта внутри бакета, без передачи данных через приложение."""
+
+        def operation() -> None:
+            self.client.copy_object(
+                Bucket=self.bucket,
+                Key=target,
+                CopySource={"Bucket": self.bucket, "Key": source},
+            )
+
+        try:
+            self._call(operation)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
+                raise ObjectNotFoundError(source) from None
             raise
 
     def iter_objects(self, prefix: str = "") -> Iterator[StoredObject]:

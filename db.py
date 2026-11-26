@@ -3,7 +3,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -376,6 +376,8 @@ def _documents_out(
             )
         )
 
+    continuations = _fetch_continuations(cur, list(types))
+
     documents = []
 
     for row in rows:
@@ -393,10 +395,135 @@ def _documents_out(
                 lines=lines_by_document.get(row["id"], []),
                 checks=checks_by_document.get(row["id"], []),
                 pages=pages_by_document.get(row["id"], []),
+                continuation_of=continuations.get(row["id"]),
             )
         )
 
     return documents
+
+
+# Лист без шапки: распознанный документ из файла, у которого не нашлось ни типа, ни номера,
+# даты и итога, ни строк. Обычно это второй лист накладной, сфотографированный отдельно.
+def _headerless(alias: str) -> str:
+    return f"""(
+        {alias}.status = 'needs_review' AND {alias}.file_format IS NOT NULL
+        AND ({alias}.type = 'unknown' OR (
+            {alias}.doc_number IS NULL AND {alias}.doc_date IS NULL AND {alias}.total IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM document_lines l WHERE l.document_id = {alias}.id))))"""
+
+
+# Сколько может пройти между загрузкой документа и его следующего листа.
+CONTINUATION_WINDOW = timedelta(minutes=10)
+
+
+def _fetch_continuations(
+    cur: psycopg.Cursor[dict[str, Any]], document_ids: list[int]
+) -> dict[int, int]:
+    """Для листов без шапки: документ, продолжением которого лист похож. Это ближайший
+    предыдущий документ того же пользователя из того же источника, загруженный незадолго до
+    листа, который сам не лист без шапки (так третий лист указывает на первый, а не на второй).
+    Подсказки нет, если этот документ нельзя дополнить: он подтверждён или распознаётся."""
+    cur.execute(
+        f"""
+        SELECT s.id, t.id AS target_id
+        FROM documents s
+        CROSS JOIN LATERAL (
+            SELECT p.id, p.status
+            FROM documents p
+            WHERE p.user_id = s.user_id AND p.id < s.id AND p.source = s.source
+                AND p.created_at >= s.created_at - %s
+                AND NOT {_headerless("p")}
+            ORDER BY p.id DESC
+            LIMIT 1
+        ) t
+        WHERE s.id = ANY(%s) AND {_headerless("s")}
+            AND t.status IN ('needs_review', 'failed')
+        """,
+        (CONTINUATION_WINDOW, document_ids),
+    )
+    return {row["id"]: row["target_id"] for row in cur.fetchall()}
+
+
+# --- листы документа: файлы присоединённых документов, следующие страницы ---
+
+
+@dataclass(frozen=True)
+class DocumentSheet:
+    from_document_id: int
+    object_key: str
+    sha256: str
+    file_name: str | None
+    file_format: str
+    page_count: int | None
+
+
+def fetch_document_sheets(
+    conn: psycopg.Connection, document_id: int
+) -> list[DocumentSheet]:
+    """Листы документа в порядке загрузки (по номеру присоединённого документа)."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT from_document_id, object_key, sha256, file_name, file_format, page_count
+            FROM document_sheets WHERE document_id = %s ORDER BY from_document_id
+            """,
+            (document_id,),
+        )
+        return [DocumentSheet(**row) for row in cur.fetchall()]
+
+
+def fetch_source_file(conn: psycopg.Connection, document_id: int) -> DocumentSheet:
+    """Исходный файл документа как будущий лист другого документа. Вызывается под
+    lock_document, у документа есть файл."""
+    with conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT id AS from_document_id, '' AS object_key, sha256, file_name, file_format,
+                   page_count
+            FROM documents WHERE id = %s
+            """,
+            (document_id,),
+        )
+        row = cur.fetchone()
+    if row is None or row["sha256"] is None or row["file_format"] is None:
+        raise RuntimeError("у документа нет исходного файла")
+    return DocumentSheet(**row)
+
+
+def save_document_sheets(
+    conn: psycopg.Connection,
+    document_id: int,
+    user_id: int,
+    sheets: Sequence[DocumentSheet],
+) -> None:
+    """Записывает листы документа и обнуляет число страниц: worker посчитает их заново."""
+    with conn.cursor() as cur:
+        cur.executemany(
+            """
+            INSERT INTO document_sheets (
+                document_id, user_id, from_document_id, object_key, sha256, file_name,
+                file_format, page_count
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    document_id,
+                    user_id,
+                    sheet.from_document_id,
+                    sheet.object_key,
+                    sheet.sha256,
+                    sheet.file_name,
+                    sheet.file_format,
+                    sheet.page_count,
+                )
+                for sheet in sheets
+            ],
+        )
+        cur.execute(
+            "UPDATE documents SET page_count = NULL WHERE id = %s", (document_id,)
+        )
 
 
 # Документ a это копия документа b (PRD §6.9, DUPLICATE, с отклонением из TASKS.md 2.3):

@@ -265,6 +265,12 @@ def test_register_same_mail(client: TestClient, payload):
             "POST", "/documents/1/reprocess", {"version": 1}, id="reprocess_document"
         ),
         pytest.param(
+            "POST",
+            "/documents/1/attach",
+            {"version": 1, "target_id": 2},
+            id="attach_document",
+        ),
+        pytest.param(
             "POST", "/documents/1/manual", {"version": 1}, id="fill_document_manually"
         ),
         pytest.param(

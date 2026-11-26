@@ -18,6 +18,7 @@ from pydantic import AwareDatetime
 import limits
 from config import APP_TZ
 from db import (
+    DocumentSheet,
     RegistryFilter,
     apply_patch,
     cancel_document_notifications,
@@ -26,21 +27,25 @@ from db import (
     fetch_audit,
     fetch_degraded_document_ids,
     fetch_document,
+    fetch_document_sheets,
     fetch_document_stats,
     fetch_documents,
     fetch_line_states,
+    fetch_source_file,
     fetch_summary,
     lock_document,
     reopen_failed,
     restart_recognition,
     save_audit,
     save_document,
+    save_document_sheets,
     transition_status,
 )
 from deps import get_current_user_id, job_queue, pool, storage
 from documents import (
     HEADER_MODELS,
     STALE_VERSION_MESSAGE,
+    STATUS_NAMES,
     DocumentNotFoundError,
     PatchError,
     Status,
@@ -55,6 +60,7 @@ from documents import (
 from logging_setup import bind_log_context
 from models import (
     ActionIn,
+    AttachIn,
     AuditEntryOut,
     ConfirmIn,
     DocumentIn,
@@ -74,7 +80,13 @@ from review import (
     recheck_document,
     verify_document,
 )
-from storage import StorageUnavailableError, document_prefix
+from storage import (
+    ObjectNotFoundError,
+    StorageUnavailableError,
+    document_prefix,
+    original_key,
+    sheet_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -818,3 +830,148 @@ def fill_document_manually(
         )
 
         return _reread(conn, document_id, user_id)
+
+
+@router.post(
+    "/documents/{document_id}/attach",
+    responses={
+        **_RECOGNITION_RESPONSES,
+        404: {
+            "description": "документ или документ, к которому присоединяют, не найден"
+        },
+        422: {"description": "документ присоединяют к самому себе"},
+        503: {"description": "хранилище недоступно"},
+    },
+)
+def attach_document(
+    document_id: int,
+    body: AttachIn,
+    user_id: Annotated[int, Depends(get_current_user_id)],
+) -> DocumentOut:
+    """«Присоединить к документу»: документ (обычно второй лист накладной, снятый отдельно)
+    становится следующими страницами документа target_id. Его файл переезжает к цели, сам он
+    удаляется (в журнале остаётся снимок), а цель распознаётся заново со всеми страницами;
+    правки человека в цели сохраняются, как при «Распознать заново». Ответ: документ-цель."""
+    target_id = body.target_id
+    if target_id == document_id:
+        raise HTTPException(
+            status_code=422, detail="Нельзя присоединить документ к самому себе"
+        )
+
+    with pool.connection() as conn:
+        # Блокировки по возрастанию номера, как везде.
+        if target_id < document_id:
+            target = _lock_attach_target(conn, target_id, user_id)
+            state = _lock_for_action(conn, document_id, user_id, body.version)
+        else:
+            state = _lock_for_action(conn, document_id, user_id, body.version)
+            target = _lock_attach_target(conn, target_id, user_id)
+
+        if state.file_format is None:
+            raise HTTPException(status_code=409, detail=NO_SOURCE_FILE)
+        if state.status not in (Status.NEEDS_REVIEW, Status.FAILED):
+            raise _refuse_status(state)
+
+        limits.ensure_room(conn, user_id)
+        limits.take(limits.REPROCESS, user_id)
+
+        moved = [fetch_source_file(conn, document_id)]
+        moved += fetch_document_sheets(conn, document_id)
+        try:
+            sheets = _copy_sheets(user_id, document_id, target_id, moved)
+        except BaseException:
+            limits.release(limits.REPROCESS, user_id)
+            raise
+
+        document = fetch_document(conn=conn, document_id=document_id, user_id=user_id)
+        if document is None:
+            raise RuntimeError("документ исчез под блокировкой")
+
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="attached",
+            document_id=document_id,
+            details={"target_id": target_id, "snapshot": document.snapshot()},
+        )
+        delete_document(conn=conn, document_id=document_id, user_id=user_id)
+        cancel_document_notifications(conn, document_id)
+        recheck_dependents(
+            conn=conn, document_id=document_id, user_id=user_id, deleted=True
+        )
+
+        save_document_sheets(conn, target_id, user_id, sheets)
+        save_audit(
+            conn=conn,
+            owner_id=user_id,
+            action="sheet_attached",
+            document_id=target_id,
+            details={"document_id": document_id, "files": len(sheets)},
+        )
+        _restart(conn, target, target_id, user_id, attached_document_id=document_id)
+        result = _reread(conn, target_id, user_id)
+
+    # После коммита, как при удалении: не вышло, объекты без документа уберёт чистка.
+    try:
+        storage.delete_prefix(document_prefix(user_id, document_id))
+    except (StorageUnavailableError, ClientError):
+        logger.warning(
+            "объекты присоединённого документа не удалены", extra={"stage": "attach"}
+        )
+    _requeue(user_id, target_id)
+
+    return result
+
+
+def _lock_attach_target(
+    conn: psycopg.Connection, target_id: int, user_id: int
+) -> DocumentState:
+    """Документ, к которому присоединяют, под блокировкой: у него должен быть файл, и он
+    должен ждать проверки или быть «ошибкой обработки»."""
+    target = lock_document(conn=conn, document_id=target_id, user_id=user_id)
+
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Документ № {target_id} не найден")
+    if target.file_format is None:
+        raise HTTPException(status_code=409, detail=NO_SOURCE_FILE)
+    if target.status not in (Status.NEEDS_REVIEW, Status.FAILED):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Нельзя присоединить к документу № {target_id} "
+                f"в статусе {STATUS_NAMES[target.status]}"
+            ),
+        )
+
+    return target
+
+
+def _copy_sheets(
+    user_id: int, document_id: int, target_id: int, moved: list[DocumentSheet]
+) -> list[DocumentSheet]:
+    """Копирует файлы присоединяемого документа под префикс цели и возвращает листы с новыми
+    ключами. Первый из moved это исходный файл документа (ключа у него ещё нет), остальные
+    его прежние листы. Сбой хранилища: скопированное убирается, ответ 503."""
+    copied: list[DocumentSheet] = []
+    try:
+        for sheet in moved:
+            source = sheet.object_key or original_key(
+                user_id, document_id, sheet.file_format
+            )
+            target = sheet_key(
+                user_id, target_id, sheet.from_document_id, sheet.file_format
+            )
+            storage.copy(source, target)
+            copied.append(replace(sheet, object_key=target))
+    except (StorageUnavailableError, ClientError, ObjectNotFoundError):
+        try:
+            storage.delete_keys([sheet.object_key for sheet in copied])
+        except (StorageUnavailableError, ClientError):
+            logger.warning("скопированные листы не удалены", extra={"stage": "attach"})
+        raise HTTPException(
+            status_code=503,
+            detail="Хранилище временно недоступно",
+            headers={"Retry-After": "30"},
+        ) from None
+
+    return copied
