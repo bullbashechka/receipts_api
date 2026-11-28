@@ -197,3 +197,10 @@ def test_env_example_has_no_secrets():
     ]
 
     assert filled == []
+
+
+def test_env_file_with_secrets_is_not_copied_into_the_docker_image():
+    # Нужна строка ровно «.env»: склеенная с соседней она ничего не исключает.
+    ignored = (ROOT / ".dockerignore").read_text().splitlines()
+
+    assert ".env" in ignored
