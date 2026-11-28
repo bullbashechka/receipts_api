@@ -131,6 +131,61 @@ def test_viewer_shows_the_page_image_zooms_and_switches_variant(
     assert any("variant=original" in url for url in requested)
 
 
+def test_dragging_the_zoomed_page_moves_it_instead_of_dragging_the_image(
+    signed_in_page: Page, upload_document, process_jobs
+):
+    document_id = upload_document(content=jpeg(320, 240))
+    process_jobs()
+    signed_in_page.goto(f"/ui/#/documents/{document_id}")
+    image = signed_in_page.get_by_role("img", name="Страница 1")
+    image.wait_for()
+    image.evaluate("el => el.decode()")
+    signed_in_page.get_by_role("button", name="Увеличить").click()
+    expect(signed_in_page.get_by_text("125%", exact=True)).to_be_visible()
+    before = image.bounding_box()
+    assert before is not None
+    x = before["x"] + before["width"] / 2
+    y = before["y"] + before["height"] / 2
+
+    signed_in_page.mouse.move(x, y)
+    signed_in_page.mouse.down()
+    signed_in_page.mouse.move(x + 80, y + 60, steps=8)
+    signed_in_page.mouse.up()
+
+    after = image.bounding_box()
+    assert after is not None
+    shift = (after["x"] - before["x"], after["y"] - before["y"])
+    assert abs(shift[0] - 80) < 3 and abs(shift[1] - 60) < 3, shift
+    # Браузер не начинает «взять картинку»: иначе он прервал бы перемещение листа.
+    started = image.evaluate(
+        "el => el.dispatchEvent("
+        "new DragEvent('dragstart', {bubbles: true, cancelable: true}))"
+    )
+    assert not started
+
+
+def test_dragging_from_the_viewer_background_does_not_select_the_card_text(
+    signed_in_page: Page, upload_document, process_jobs
+):
+    document_id = upload_document(content=jpeg(320, 240))
+    process_jobs()
+    signed_in_page.goto(f"/ui/#/documents/{document_id}")
+    signed_in_page.get_by_role("img", name="Страница 1").wait_for()
+    stage = signed_in_page.locator(".ui-viewer-stage").bounding_box()
+    heading = signed_in_page.get_by_role("heading", level=1).bounding_box()
+    assert stage is not None and heading is not None
+
+    # Тянем за тёмный фон рядом с фото в сторону полей карточки.
+    signed_in_page.mouse.move(stage["x"] + 10, stage["y"] + 10)
+    signed_in_page.mouse.down()
+    signed_in_page.mouse.move(
+        heading["x"] + heading["width"], heading["y"] + 400, steps=10
+    )
+    signed_in_page.mouse.up()
+
+    assert signed_in_page.evaluate("() => getSelection().toString()") == ""
+
+
 def test_viewer_switches_between_pdf_pages(
     signed_in_page: Page, upload_document, process_jobs
 ):
