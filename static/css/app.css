@@ -447,7 +447,7 @@ button.ui-stat { font: inherit; color: inherit; background: var(--surface); }
 
 /* Карточка документа */
 .ui-main.is-flush { overflow: hidden; }
-.ui-viewer-stage { position: absolute; inset: 56px 0; display: grid; place-items: center; overflow: hidden; cursor: grab; touch-action: none; }
+.ui-viewer-stage { position: absolute; inset: 56px 0; display: grid; place-items: center; overflow: hidden; cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; }
 .ui-viewer-stage.is-dragging { cursor: grabbing; }
 .ui-viewer-stage img { max-width: 100%; max-height: 100%; transform-origin: center; user-select: none; -webkit-user-drag: none; box-shadow: 0 20px 50px rgba(0, 0, 0, .45); }
 .ui-viewer-empty { display: grid; justify-items: center; gap: var(--space-3); padding: var(--space-6); color: var(--on-ink-muted); text-align: center; }

@@ -86,7 +86,9 @@ export function createViewer({ documentId, pages }) {
         url = await fetchUrl(number, "original");
       }
       if (destroyed || token !== showToken) return;
-      const image = h("img", { src: url, alt: `Страница ${number}`, draggable: false });
+      const image = h("img", { src: url, alt: `Страница ${number}` });
+      // Не через h(): он пропускает false, а -webkit-user-drag из CSS Firefox не понимает.
+      image.draggable = false;
       replaceContent(stage, image);
       renderTransform(image);
     } catch (error) {
@@ -131,6 +133,8 @@ export function createViewer({ documentId, pages }) {
     },
     { passive: false },
   );
+  // Лист двигаем сами: перетаскивание браузером («взять картинку») прервало бы жест.
+  stage.addEventListener("dragstart", (event) => event.preventDefault());
   stage.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     stage.setPointerCapture(event.pointerId);
