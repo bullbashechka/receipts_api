@@ -186,6 +186,29 @@ def test_dragging_from_the_viewer_background_does_not_select_the_card_text(
     assert signed_in_page.evaluate("() => getSelection().toString()") == ""
 
 
+def test_retry_button_loads_the_page_image_after_a_failure(
+    signed_in_page: Page, upload_document, process_jobs
+):
+    document_id = upload_document(content=jpeg(320, 240))
+    process_jobs()
+    failed: list[str] = []
+
+    def fail_once(route):
+        if failed:
+            route.continue_()
+        else:
+            failed.append(route.request.url)
+            route.fulfill(status=500, json={"detail": "сбой"})
+
+    signed_in_page.route("**/image**", fail_once)
+    signed_in_page.goto(f"/ui/#/documents/{document_id}")
+    viewer = signed_in_page.get_by_role("region", name="Изображение документа")
+
+    viewer.get_by_role("button", name="Повторить").click()
+
+    expect(viewer.get_by_role("img", name="Страница 1")).to_be_visible()
+
+
 def test_viewer_switches_between_pdf_pages(
     signed_in_page: Page, upload_document, process_jobs
 ):

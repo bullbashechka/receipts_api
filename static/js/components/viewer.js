@@ -136,7 +136,8 @@ export function createViewer({ documentId, pages }) {
   // Лист двигаем сами: перетаскивание браузером («взять картинку») прервало бы жест.
   stage.addEventListener("dragstart", (event) => event.preventDefault());
   stage.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
+    // С кнопки («Повторить») жест не начинается: захват указателя отобрал бы у неё нажатие.
+    if (event.button !== 0 || event.target.closest("button")) return;
     stage.setPointerCapture(event.pointerId);
     stage.classList.add("is-dragging");
     let lastX = event.clientX;
